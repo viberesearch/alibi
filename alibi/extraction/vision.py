@@ -3,10 +3,10 @@
 Three-stage pipeline (default):
   Stage 1: glm-ocr (fast OCR) → raw text
   Stage 2: Heuristic text parser → pre-structured data
-  Stage 3: qwen3.5:9b (text-only) → correction/enrichment JSON
+  Stage 3: ollama_structure_model (text-only) → correction/enrichment JSON
 
 Falls back to two-stage (skip parser) when heuristic confidence < 0.3,
-and to legacy single-stage vision (qwen3-vl:30b) when verification fails.
+and to legacy single-stage vision (ollama_model) when verification fails.
 """
 
 import base64
@@ -282,7 +282,7 @@ def extract_from_image(
     Stage 3: LLM correction/enrichment → final JSON
     Verify: arithmetic checks → confidence score
     Fallback: if parser confidence < 0.3, skip to full LLM structuring
-              if verification confidence < 0.3, use legacy qwen3-vl
+              if verification confidence < 0.3, use legacy vision (ollama_model)
 
     The raw OCR text is injected into the result as ``raw_text`` if not
     already present.
