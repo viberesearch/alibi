@@ -100,8 +100,9 @@ uv sync --extra all
 # Pull the OCR model
 ollama pull glm-ocr
 
-# Optional: pull the local LLM for Stage 3 structuring + local enrichment
-ollama pull gemma4:12b-mlx
+# Optional: pull the local LLM for Stage 3 structuring, local enrichment and fallback OCR
+# (needs Ollama >= 0.40.21 and ~25-28 GB; on a smaller machine use gemma4:12b-mlx)
+ollama pull qwen4:35b-a3b
 ```
 
 ### Configure
@@ -142,7 +143,7 @@ Service Layer (alibi/services/ — 13 facades, ~88 functions)
   +---> Extraction Pipeline (3-stage hybrid)
   |       Stage 1: OCR (glm-ocr, local, 1.5-6s)
   |       Stage 2: Heuristic parser (~2ms, handles 64% of docs)
-  |       Stage 3: LLM structuring (local gemma4:12b-mlx OR cloud Gemini 3.5 Flash)
+  |       Stage 3: LLM structuring (local qwen4:35b-a3b OR cloud Gemini 3.5 Flash)
   |
   +---> Atom-Cloud-Fact Pipeline
   |       atoms/parser -> clouds/formation -> clouds/collapse
@@ -161,10 +162,10 @@ The extraction pipeline's Stage 3 (LLM correction) supports two backends:
 
 | | Local (Ollama) | Cloud (Gemini) |
 |---|---|---|
-| Model | gemma4:12b-mlx | Gemini 3.5 Flash |
+| Model | qwen4:35b-a3b (or gemma4:12b-mlx) | Gemini 3.5 Flash |
 | Cost | Free | ~$0.001/doc |
 | Speed | 2-5s | 0.5-1s |
-| RAM | ~8GB | None |
+| RAM | ~25-28GB (gemma4:12b-mlx ~8GB) | None |
 | Privacy | Full | Product names only (no PII) |
 | Config | Default | `ALIBI_GEMINI_EXTRACTION_ENABLED=true` |
 
@@ -611,7 +612,7 @@ Alibi has been developed and tested primarily on **Cyprus receipts and invoices*
 - Bank statements and payment confirmations
 - Card terminal slips (JCC, viva.com, Worldline)
 
-The heuristic parser and LLM correction are language-agnostic. Non-Latin scripts (Greek, Russian, CJK) are supported via the OCR fallback model (`minicpm-v`).
+The heuristic parser and LLM correction are language-agnostic. Non-Latin scripts (Greek, Russian, CJK) are supported via the OCR fallback model (`ALIBI_OLLAMA_OCR_FALLBACK_MODEL`, `qwen4:35b-a3b` recommended).
 
 ## Documentation
 

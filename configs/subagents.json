@@ -96,8 +96,8 @@
   },
   "local_llm_alternatives": {
     "description": "For operational apps, use local Ollama models instead of subagents",
-    "code_review": "qwen3.8:27b-mlx",
-    "summarization": "qwen3:30b",
+    "code_review": "qwen4:35b-a3b",
+    "summarization": "qwen4:35b-a3b",
     "embeddings": "qwen3-embedding:0.6b"
   }
 }

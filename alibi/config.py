@@ -38,18 +38,25 @@ class Config(BaseSettings):
 
     # Ollama settings
     ollama_url: str = Field(default="http://127.0.0.1:11434")
-    ollama_model: str = Field(default="qwen3-vl:30b")
+    # qwen4:35b-a3b replaced qwen3-vl:30b on 2026-12-05 (better on receipt photos, faster).
+    ollama_model: str = Field(default="qwen4:35b-a3b")
     ollama_ocr_model: str = Field(default="glm-ocr")
     ollama_ocr_fallback_model: Optional[str] = Field(default=None)
-    # Structuring model (Stage 3, OCR text -> schema JSON). gemma4:12b-mlx
+    # Structuring model (Stage 3, OCR text -> schema JSON). qwen4:35b-a3b since
+    # 2026-12-05: on 40 real receipts it matched gemma4:12b-mlx on
+    # total/date/vendor/items and was about a third faster; categorisation
+    # 147 vs 133 of 173 exact, 0 vs 10 invalid paths. Needs ~25-28 GB and
+    # Ollama >= 0.40.21; set gemma4:12b-mlx (~8 GB) on a smaller machine.
+    # Needs "qwen4" in structurer._THINKING_CAPABLE_MODELS (think=false).
+    # Before: gemma4:12b-mlx
     # (MLX/MTP engine, Ollama 0.31+) replaced plain gemma4:12b after a 6-receipt
     # production-path A/B: better quality (verify 0.925 vs 0.848, fill 0.883 vs
     # 0.85; json_ok + items tied) AND ~44% faster (13.6s vs 24.2s/doc). MTP draft
     # tokens raise eval_count (754 vs 470) but wall-clock still wins. Text-only,
-    # which is correct here: Stage 3 is text->JSON; vision stays on qwen3-vl:30b.
+    # which is correct here: Stage 3 is text->JSON; vision used ollama_model.
     # History: gemma4:12b had beaten qwen3.5:9b (verify 0.87 vs 0.76, fill 0.85
     # vs 0.77). Routes via /api/chat with think=false + format schema.
-    ollama_structure_model: str = Field(default="gemma4:12b-mlx")
+    ollama_structure_model: str = Field(default="qwen4:35b-a3b")
     ollama_keep_alive: int = Field(default=300)  # seconds; 0 = unload immediately
     ollama_num_predict: int = Field(
         default=4096
@@ -192,7 +199,7 @@ class Config(BaseSettings):
     gemini_enrichment_enabled: bool = Field(default=False)
     gemini_enrichment_model: str = Field(default="gemini-3.5-flash")
 
-    # Gemini extraction (Stage 3 replacement for Ollama qwen3.5:9b)
+    # Gemini extraction (cloud alternative to the Ollama structuring model)
     gemini_extraction_enabled: bool = Field(default=False)
     gemini_extraction_model: str = Field(default="gemini-3.5-flash")
     # Output token budget for Gemini extraction/vision. A long receipt (30+

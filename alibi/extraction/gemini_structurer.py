@@ -1,6 +1,7 @@
 """Gemini-based OCR text structuring (Stage 3 replacement).
 
-Replaces qwen3.5:9b as the LLM stage in the 3-stage extraction pipeline.
+Cloud alternative to the local Ollama structuring model in the 3-stage
+extraction pipeline.
 Uses Google Gemini with Pydantic structured output for reliable JSON
 extraction from OCR text.
 

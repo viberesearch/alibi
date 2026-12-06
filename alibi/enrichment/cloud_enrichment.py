@@ -479,7 +479,7 @@ def refine_categories_by_cloud(
     updates items where the cloud model disagrees with the local LLM category.
 
     Uses the configured cloud_enrichment_model (default: claude-sonnet-5-5),
-    which has higher category accuracy than the local LLM (qwen3.5:9b).
+    which has higher category accuracy than the local LLM.
 
     Args:
         db: Database connection.

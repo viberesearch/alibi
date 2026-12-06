@@ -29,7 +29,7 @@ class TestConfigDefaults:
 
         # Ollama settings
         assert config.ollama_url == "http://127.0.0.1:11434"
-        assert config.ollama_model == "qwen3-vl:30b"
+        assert config.ollama_model == "qwen4:35b-a3b"
 
         # Processing
         assert config.auto_process is False
