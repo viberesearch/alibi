@@ -31,14 +31,15 @@ _CLOUD_CONFIDENCE = 0.85
 _ENRICHMENT_SOURCE = "cloud_api"
 
 # Default model — cheapest/fastest Haiku model for initial enrichment
-_DEFAULT_MODEL = "claude-haiku-4-5"
+_DEFAULT_MODEL = "claude-haiku-5-5"
 
 # Claude Opus 5.5 always thinks — `thinking: {"type": "disabled"}` 400s at
 # every effort level, and so does Sonnet 5.5 (its lowest setting is
-# `thinking: {"type": "between_tools"}`). Sonnet 5, Haiku 4.5 and any
-# legacy override still accept disablement. Detected by prefix so an
-# operator can still override `cloud_enrichment_model` to an older Opus
-# or Sonnet without tripping the 5.5-only branches.
+# `thinking: {"type": "between_tools"}`). Haiku 5.5 (at its default effort
+# `medium`), Sonnet 5 and any legacy override still accept disablement.
+# Detected by prefix so an operator can still override
+# `cloud_enrichment_model` to an older Opus or Sonnet without tripping the
+# 5.5-only branches.
 _OPUS_5_5_PREFIX = "claude-opus-5-5"
 _SONNET_5_5_PREFIX = "claude-sonnet-5-5"
 
@@ -142,8 +143,8 @@ def _thinking_request_fields(model: str) -> dict[str, Any]:
     at `low` effort. Claude Sonnet 5.5 also rejects `disabled`; its lowest
     setting is `{"type": "between_tools"}` (no other fields), which only
     thinks between tool calls, so this tool-free request gets no thinking
-    blocks. Every other model served here (Sonnet 5, Haiku 4.5, and any
-    legacy override) accepts explicit disablement, which keeps the
+    blocks. Every other model served here (Haiku 5.5 at its default effort
+    `medium`, Sonnet 5, and any legacy override) accepts explicit disablement, which keeps the
     response to a single text block with no thinking-token cost.
     """
     if model.startswith(_OPUS_5_5_PREFIX):

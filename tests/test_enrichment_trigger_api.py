@@ -423,7 +423,7 @@ class TestGetModel:
         sent_json = mock_post.call_args.kwargs.get("json") or mock_post.call_args[
             1
         ].get("json")
-        assert sent_json["model"] == "claude-haiku-4-5"
+        assert sent_json["model"] == "claude-haiku-5-5"
 
     def test_opus_5_5_uses_effort_not_disabled_thinking(self) -> None:
         """Opus 5.5 400s on thinking disabled at any effort — must use effort instead."""

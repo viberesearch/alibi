@@ -903,7 +903,11 @@ class TestCloudEnrichment:
         assert mock_post.called
         call_kwargs = mock_post.call_args
         sent_json = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
-        assert sent_json["model"] == "claude-haiku-4-5"
+        assert sent_json["model"] == "claude-haiku-5-5"
+        # Haiku 5.5 accepts disabled thinking at its default effort; it rejects
+        # sampling parameters, so none may be sent.
+        assert sent_json["thinking"] == {"type": "disabled"}
+        assert not {"temperature", "top_p", "top_k"} & sent_json.keys()
         assert len(sent_json["messages"]) == 1
         assert "Nutella 400g" in sent_json["messages"][0]["content"]
         assert "3017624010701" in sent_json["messages"][0]["content"]
