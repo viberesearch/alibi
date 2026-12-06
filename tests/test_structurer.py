@@ -199,3 +199,21 @@ class TestPromptConstruction:
 
         prompt = get_text_extraction_prompt("text", "invoice")
         assert "invoice" in prompt.lower()
+
+
+class TestQwen4ThinkingDisabled:
+    """qwen4 is a hybrid reasoning model: structuring must send think=false."""
+
+    @patch("alibi.extraction.structurer.httpx.Client")
+    def test_qwen4_request_sets_think_false(self, mock_client_cls):
+        from alibi.extraction.structurer import _call_ollama_text
+
+        client = mock_client_cls.return_value.__enter__.return_value
+        client.post.return_value.json.return_value = {
+            "response": "{}",
+            "message": {"content": "{}"},
+            "done_reason": "stop",
+        }
+        _call_ollama_text("http://test:11434", "qwen4:35b-a3b", "prompt", 10.0)
+        body = client.post.call_args.kwargs["json"]
+        assert body["think"] is False

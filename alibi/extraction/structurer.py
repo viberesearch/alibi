@@ -1,7 +1,7 @@
 """Stage 2: Structure raw OCR text into JSON using a text-only model.
 
 Takes the raw text from Stage 1 (OCR) and sends it to a text-only LLM
-(e.g. qwen3:30b) via the Ollama /api/generate endpoint — no images field.
+(``ollama_structure_model``, qwen4:35b-a3b by default) via Ollama — no images field.
 The model parses the OCR text and returns structured extraction JSON.
 """
 
@@ -30,7 +30,8 @@ _CHAT_ENDPOINT_MODELS = ("gemma4", "gemma3", "exaone", "sarvam")
 # "/no_think" directive is ignored: qwen3.5 burns the ENTIRE num_predict
 # budget on reasoning tokens and returns an empty response. The think=false
 # request field is the only reliable switch.
-_THINKING_CAPABLE_MODELS = ("qwen3", "gemma4", "gemma3", "exaone", "sarvam")
+# qwen4 (2026-12-05): without think=false it reasons on every structuring call.
+_THINKING_CAPABLE_MODELS = ("qwen3", "qwen4", "gemma4", "gemma3", "exaone", "sarvam")
 
 
 def get_extraction_json_schema(doc_type: str) -> dict[str, Any]:

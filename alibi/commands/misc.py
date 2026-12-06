@@ -158,7 +158,7 @@ def setup() -> None:
         # Check model
         health_full = check_health(check_model=True)
         if not health_full.ollama_model_loaded:
-            model = click.prompt("Ollama model", default="qwen3-vl:30b")
+            model = click.prompt("Ollama model", default="qwen4:35b-a3b")
             console.print(f"  Pull with: ollama pull {model}")
         else:
             console.print(f"  Model: {health_full.ollama_model}")
