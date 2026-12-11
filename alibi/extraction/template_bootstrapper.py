@@ -247,15 +247,23 @@ def extract_vendor_details(
     return details
 
 
+# Details a known vendor's identity may suggest for a document that prints none.
+# Never vat, tax_id or legal_name: those are identity, printed or absent.
+_SUGGESTED_DETAILS = ("address", "phone", "website")
+
+
 def apply_vendor_details(
     extraction_data: dict[str, Any],
     vendor_details: dict[str, str],
     doc_type: str,
 ) -> dict[str, Any]:
-    """Apply cached vendor details to extraction, filling gaps.
+    """Record what a known vendor's identity says for the details a document lacks.
 
-    Used for subsequent documents from a known vendor — pre-fills
-    vendor contact fields the parser may have missed.
+    The suggestions go to ``extraction_data["_enriched"]`` (display and
+    diagnostics), never into the vendor fields: those hold what the document
+    prints, so the YAML, the atoms and the identity details stay printed
+    evidence. Only address, phone and website; vat, tax_id and legal_name are
+    never filled in. Call it only for an identity found through a registration.
     """
     if not vendor_details:
         return extraction_data
@@ -264,13 +272,16 @@ def apply_vendor_details(
         doc_type, _DETAILS_TO_EXTRACTION.get("receipt", {})
     )
     updated = dict(extraction_data)
+    enriched = dict(updated.get("_enriched") or {})
 
-    for detail_key, extract_key in detail_map.items():
+    for detail_key in _SUGGESTED_DETAILS:
+        extract_key = detail_map.get(detail_key)
         cached = vendor_details.get(detail_key)
-        existing = updated.get(extract_key)
-        if cached and not existing:
-            updated[extract_key] = cached
+        if extract_key and cached and not updated.get(extract_key):
+            enriched.setdefault(extract_key, cached)
 
+    if enriched:
+        updated["_enriched"] = enriched
     return updated
 
 

@@ -117,7 +117,8 @@ Rules:
 - EMBEDDED SIZE TOKEN: If a name contains a size like "450G", "1L", "720ML", "1,5L", "250 g" or "200G/GOUDA" (a number with a weight/volume unit g, kg, ml or l, possibly mid-name or before a "/" translation), extract unit_raw as that unit and unit_quantity as that number, and drop the size token from the name. Do NOT leave such items as pcs. Examples: "PASTA 450G" → name="PASTA", unit_raw="g", unit_quantity=450. "CALABRIA OLIVE OIL 2L" → name="CALABRIA OLIVE OIL", unit_raw="l", unit_quantity=2.
 - MULTIPACKS "N x M<unit>": e.g. "TOM.PASTE 4X70G" or "WATER 6X1,5L" means N units of M each. Set unit_raw to the unit and unit_quantity to the TOTAL content N*M (4X70G → unit_quantity=280; 6X1,5L → unit_quantity=9), with quantity=1 for one pack purchased. (A bare "X12" with no unit is a count of 12, not a size.)
 - Ensure total_price = quantity * unit_price where possible.
-- unit_price MUST be the VAT-inclusive (gross) price as printed on the receipt. Never back-calculate net (ex-VAT) prices from the VAT rate.
+- unit_price MUST be the price exactly as printed on the line: VAT-inclusive (gross) where the receipt prints VAT inside its prices. Never back-calculate net prices from a VAT rate, and never add sales tax to a price.
+- AMERICAN DOCUMENTS (a US state and ZIP, $ prices, "Sales Tax"): the prices are printed before tax. The sales tax is the "tax" field with its rate (tax_type "sales_tax"), never a line item, and subtotal + tax (+ tip) = total. Numeric dates are month-first: 12/05/2026 is 2026-12-05. A letter after a price (T, F, N) is a tax flag, not part of the name. There is no VAT number (vendor_vat null; an EIN is vendor_tax_id). A suggested-tip table ("18% $6.57  20% $7.30") is neither an item nor a tip; a "Tip" or "Gratuity included" row that is part of the total is a line item named Tip or Gratuity.
 - Include ALL line items, even if some fields are missing."""
 
 INVOICE_PROMPT_V2 = """Analyze this invoice and extract ALL information with maximum detail.
@@ -596,7 +597,8 @@ Rules:
 - For receipts/invoices: line_items[] should list items. transactions[] should be empty.
 - For payment confirmations: focus on payment fields. line_items[] empty unless items shown.
 - Ensure total_price = quantity * unit_price where possible.
-- unit_price MUST be the VAT-inclusive (gross) price as printed on the receipt. Never back-calculate net (ex-VAT) prices from the VAT rate.
+- unit_price MUST be the price exactly as printed on the line: VAT-inclusive (gross) where the receipt prints VAT inside its prices. Never back-calculate net prices from a VAT rate, and never add sales tax to a price.
+- AMERICAN DOCUMENTS (a US state and ZIP, $ prices, "Sales Tax"): the prices are printed before tax. The sales tax is the "tax" field with its rate (tax_type "sales_tax"), never a line item, and subtotal + tax (+ tip) = total. Numeric dates are month-first: 12/05/2026 is 2026-12-05. A letter after a price (T, F, N) is a tax flag, not part of the name. There is no VAT number (vendor_vat null; an EIN is vendor_tax_id). A suggested-tip table ("18% $6.57  20% $7.30") is neither an item nor a tip; a "Tip" or "Gratuity included" row that is part of the total is a line item named Tip or Gratuity.
 - Include ALL items/transactions, even if some fields are missing.
 - The document_type field is your best classification of what this document is."""
 
@@ -605,6 +607,30 @@ OCR_PROMPT = (
     "Return the complete text exactly as written, preserving layout and line breaks. "
     "Include every number, price, date, and symbol you can see."
 )
+
+
+# Appended to a prompt whose document text reads as American (the static image
+# prompts carry the same rules as a bullet).
+US_DOCUMENT_NOTE = (
+    "\n\nAMERICAN DOCUMENT (a US state and ZIP, $ prices, sales tax): prices are "
+    "printed before tax. unit_price and total_price are the prices as printed; "
+    "never add or remove tax. The sales tax is the tax field with its rate "
+    '(tax_type "sales_tax"), never a line item, and subtotal + tax (+ tip) = '
+    "total. Numeric dates are month-first: 12/05/2026 is 2026-12-05. A letter "
+    "after a price (T, F, N) is a tax flag, not part of the name. There is no "
+    "VAT number: vendor_vat is null (an EIN is vendor_tax_id). A suggested-tip "
+    'table ("18% $6.57  20% $7.30") is neither an item nor a tip; a Tip or '
+    '"Gratuity included" row that is part of the total is a line item.'
+)
+
+
+def _with_us_note(prompt: str, text: str) -> str:
+    """``prompt`` plus the American-document rules when ``text`` reads as one."""
+    from alibi.normalizers.jurisdiction import is_us_text
+
+    if "AMERICAN DOCUMENT" in prompt or not is_us_text(text):
+        return prompt
+    return prompt + US_DOCUMENT_NOTE
 
 
 def get_text_extraction_prompt(
@@ -654,7 +680,8 @@ def get_text_extraction_prompt(
     if skip_idx > 0:
         base_prompt = "\n".join(lines[skip_idx:])
 
-    return preamble + "Extract structured data from the text above.\n\n" + base_prompt
+    prompt = preamble + "Extract structured data from the text above.\n\n" + base_prompt
+    return _with_us_note(prompt, raw_text)
 
 
 TEXT_STRUCTURE_PROMPT = """Analyze the following extracted text from a document and structure it.
@@ -1019,7 +1046,7 @@ def get_correction_prompt(
         "obvious mistakes (misread digits, garbled characters).\n\n"
     )
 
-    return preamble + prompt + confidence_hint
+    return _with_us_note(preamble + prompt + confidence_hint, ocr_text)
 
 
 def get_purchase_atomization_prompt(receipt_json: str) -> str:

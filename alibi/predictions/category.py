@@ -45,7 +45,7 @@ def prepare_category_training_data(
     rows: list[dict[str, Any]] = []
     for f in facts:
         vendor = f.get("vendor") or ""
-        items = v2_store.get_fact_items(db, f["id"])
+        items = v2_store.get_reliable_fact_items(db, f["id"])
         for item in items:
             cat = item.get("category")
             if not cat:

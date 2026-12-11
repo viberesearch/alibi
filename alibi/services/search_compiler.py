@@ -83,7 +83,7 @@ def build_search_context(db: DatabaseManager) -> dict[str, Any]:
 
     fact_types = _distinct("SELECT DISTINCT fact_type FROM facts")
     vendors = _distinct("SELECT DISTINCT vendor FROM facts")
-    categories = _distinct("SELECT DISTINCT category FROM fact_items")
+    categories = _distinct("SELECT DISTINCT category FROM reliable_fact_items")
 
     rng = db.fetchone(
         "SELECT MIN(event_date), MAX(event_date), "
@@ -360,7 +360,7 @@ def _filter_by_category(
     ids = [f["id"] for f in facts]
     placeholders = ",".join("?" for _ in ids)
     rows = db.fetchall(
-        f"SELECT DISTINCT fact_id FROM fact_items "  # noqa: S608 - placeholders are param-bound
+        f"SELECT DISTINCT fact_id FROM reliable_fact_items "  # noqa: S608 - placeholders are param-bound
         f"WHERE category = ? AND fact_id IN ({placeholders})",
         tuple([category, *ids]),
     )

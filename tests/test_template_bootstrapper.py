@@ -279,32 +279,39 @@ class TestExtractVendorDetails:
 
 
 class TestApplyVendorDetails:
-    def test_fills_gaps_in_extraction(self):
+    def test_suggests_gaps_apart_from_printed_fields(self):
         extraction = {"vendor": "ACME", "total": "10.00"}
         details = {
             "address": "123 Main St",
             "phone": "+1-555-0123",
             "vat": "CY12345678X",
+            "tax_id": "12345678P",
+            "legal_name": "ACME LTD",
         }
         result = apply_vendor_details(extraction, details, "receipt")
-        assert result["vendor_address"] == "123 Main St"
-        assert result["vendor_phone"] == "+1-555-0123"
-        assert result["vendor_vat"] == "CY12345678X"
-        assert result["vendor"] == "ACME"  # unchanged
+        # Printed fields stay as the document had them
+        assert "vendor_phone" not in result
+        assert "vendor_address" not in result
+        assert result["vendor"] == "ACME"
+        # Only address, phone and website are suggested, never an identity
+        assert result["_enriched"] == {
+            "vendor_address": "123 Main St",
+            "vendor_phone": "+1-555-0123",
+        }
 
-    def test_does_not_overwrite_existing(self):
-        extraction = {"vendor": "ACME", "vendor_vat": "EXISTING_VAT"}
-        details = {"vat": "CACHED_VAT", "address": "123 Main St"}
+    def test_does_not_suggest_over_printed_value(self):
+        extraction = {"vendor": "ACME", "vendor_phone": "111"}
+        details = {"phone": "222", "address": "123 Main St"}
         result = apply_vendor_details(extraction, details, "receipt")
-        assert result["vendor_vat"] == "EXISTING_VAT"
-        assert result["vendor_address"] == "123 Main St"
+        assert result["vendor_phone"] == "111"
+        assert result["_enriched"] == {"vendor_address": "123 Main St"}
 
     def test_invoice_maps_to_issuer_fields(self):
         extraction = {"issuer": "Widgets Inc"}
         details = {"address": "456 Ave", "vat": "DE123"}
         result = apply_vendor_details(extraction, details, "invoice")
-        assert result["issuer_address"] == "456 Ave"
-        assert result["issuer_vat"] == "DE123"
+        assert "issuer_vat" not in result
+        assert result["_enriched"] == {"issuer_address": "456 Ave"}
 
     def test_empty_details_returns_unchanged(self):
         extraction = {"vendor": "ACME"}
@@ -538,14 +545,98 @@ class TestVendorDetailsCRUD:
         loaded_details = load_vendor_details(mock_db, identity_id)
         assert loaded_details["address"] == "123 St"
 
-    def test_save_does_not_overwrite_existing_details(self, mock_db):
+    def test_unprinted_detail_keeps_stored_value(self, mock_db):
         identity_id = self._create_identity(mock_db)
-        save_vendor_details(mock_db, identity_id, {"address": "First", "phone": "111"})
-        save_vendor_details(mock_db, identity_id, {"address": "Second", "vat": "CY123"})
+        save_vendor_details(
+            mock_db, identity_id, {"address": "First", "phone": "111111"}
+        )
+        save_vendor_details(mock_db, identity_id, {"vat": "CY123"})
         loaded = load_vendor_details(mock_db, identity_id)
-        assert loaded["address"] == "First"  # NOT overwritten
-        assert loaded["phone"] == "111"
-        assert loaded["vat"] == "CY123"  # new field added
+        assert loaded["address"] == "First"
+        assert loaded["phone"] == "111111"
+        assert loaded["vat"] == "CY123"
+
+    def _vendor_with_documents(self, db, phones, website=None):
+        """An identity whose vendor key holds one fact per printed phone."""
+        from datetime import date
+
+        from alibi.identities.store import add_member
+        from tests.test_historical import _seed_vendor
+
+        identity_id = self._create_identity(db, "Pets")
+        add_member(db, identity_id, "vendor_key", "CY12345678X")
+        for i, phone in enumerate(phones):
+            _seed_vendor(
+                db,
+                "Pets",
+                registration="CY12345678X",
+                phone=phone,
+                website=website,
+                event_date=date(2026, 1, 1 + i),
+            )
+        return identity_id
+
+    def test_refresh_takes_the_most_frequent_printed_phone(self, mock_db):
+        from alibi.extraction.templates import refresh_vendor_details
+
+        identity_id = self._vendor_with_documents(
+            mock_db, ["25212264", "25212254", "25212254", "25212254"]
+        )
+        refresh_vendor_details(mock_db, identity_id)
+        assert load_vendor_details(mock_db, identity_id)["phone"] == "25212254"
+
+    def test_one_misread_never_sticks_over_later_documents(self, mock_db):
+        identity_id = self._vendor_with_documents(mock_db, ["25212264"])
+        save_vendor_details(mock_db, identity_id, {"phone": "25212254"})
+        # One vote each: the earlier document keeps the value
+        assert load_vendor_details(mock_db, identity_id)["phone"] == "25212264"
+
+    def test_two_documents_outvote_one_misread(self, mock_db):
+        identity_id = self._vendor_with_documents(mock_db, ["25212264", "25212254"])
+        save_vendor_details(mock_db, identity_id, {"phone": "25212254"})
+        assert load_vendor_details(mock_db, identity_id)["phone"] == "25212254"
+
+    def test_new_misread_does_not_replace_a_single_earlier_value(self, mock_db):
+        identity_id = self._vendor_with_documents(mock_db, ["25212254"])
+        save_vendor_details(mock_db, identity_id, {"phone": "25212264"})
+        assert load_vendor_details(mock_db, identity_id)["phone"] == "25212254"
+
+    def test_new_address_is_folded_out_of_mixed_scripts(self, mock_db):
+        identity_id = self._create_identity(mock_db)
+        save_vendor_details(
+            mock_db,
+            identity_id,
+            {"address": "4 AKARNANIAS, LIMASSOL, KY\u03a0\u0420O\u03a3"},
+        )
+        address = load_vendor_details(mock_db, identity_id)["address"]
+        assert address.endswith("\u039a\u03a5\u03a0\u03a1\u039f\u03a3")
+
+    def test_placeholder_phone_is_not_stored(self, mock_db):
+        identity_id = self._create_identity(mock_db)
+        save_vendor_details(mock_db, identity_id, {"phone": "+357 000 000-00-00"})
+        assert "phone" not in load_vendor_details(mock_db, identity_id)
+        save_vendor_details(mock_db, identity_id, {"phone": "+357 25 000 000"})
+        assert load_vendor_details(mock_db, identity_id)["phone"] == "+357 25 000 000"
+
+    def test_email_is_never_a_website(self, mock_db):
+        from alibi.extraction.templates import refresh_vendor_details
+
+        identity_id = self._vendor_with_documents(
+            mock_db, ["25212254"], website="shop@example.com"
+        )
+        save_vendor_details(mock_db, identity_id, {"website": "shop@example.com"})
+        refresh_vendor_details(mock_db, identity_id)
+        assert "website" not in load_vendor_details(mock_db, identity_id)
+
+    def test_name_alone_pulls_in_no_other_vendor(self, mock_db):
+        """Documents of another vendor with a similar name carry no vote."""
+        from alibi.extraction.templates import refresh_vendor_details
+        from tests.test_historical import _seed_vendor
+
+        identity_id = self._vendor_with_documents(mock_db, ["25212254"])
+        _seed_vendor(mock_db, "Pets Garden", registration="CY99999999Z", phone="999")
+        refresh_vendor_details(mock_db, identity_id)
+        assert load_vendor_details(mock_db, identity_id)["phone"] == "25212254"
 
     def test_save_filters_unknown_fields(self, mock_db):
         identity_id = self._create_identity(mock_db)
@@ -577,3 +668,114 @@ class TestVendorDetailsCRUD:
         save_vendor_details(mock_db, identity_id, {})
         loaded = load_vendor_details(mock_db, identity_id)
         assert loaded == {}
+
+    def _chain_documents(self, db, addresses):
+        """An identity whose vendor key holds one fact per printed address."""
+        from datetime import date
+
+        from alibi.identities.store import add_member
+        from tests.test_historical import _seed_vendor
+
+        identity_id = self._create_identity(db, "Chain")
+        add_member(db, identity_id, "vendor_key", "CY12345678X")
+        for i, address in enumerate(addresses):
+            _seed_vendor(
+                db,
+                "Chain",
+                registration="CY12345678X",
+                address=address,
+                event_date=date(2026, 1, 1 + i),
+            )
+        return identity_id
+
+    def test_branches_of_a_chain_never_flip_the_stored_address(self, mock_db):
+        from datetime import date
+
+        from alibi.extraction.templates import refresh_vendor_details
+        from tests.test_historical import _seed_vendor
+
+        identity_id = self._chain_documents(mock_db, ["TSERIOU AVE 228, STROVOLOS"])
+        save_vendor_details(mock_db, identity_id, {"address": "TSERIOU AVE 228"})
+        assert load_vendor_details(mock_db, identity_id)["address"] == (
+            "TSERIOU AVE 228, STROVOLOS"
+        )
+        # two more documents of another branch outvote the first, not its address
+        for day in (10, 11):
+            _seed_vendor(
+                mock_db,
+                "Chain",
+                registration="CY12345678X",
+                address="SPYROU KYPRIANOU 135, LIMASSOL",
+                event_date=date(2026, 2, day),
+            )
+        refresh_vendor_details(
+            mock_db, identity_id, {"address": "Spirou Kyprianou 135"}
+        )
+        assert load_vendor_details(mock_db, identity_id)["address"] == (
+            "TSERIOU AVE 228, STROVOLOS"
+        )
+
+    def test_chain_without_a_stored_address_gets_none(self, mock_db):
+        from alibi.extraction.templates import refresh_vendor_details
+
+        identity_id = self._chain_documents(
+            mock_db, ["TSERIOU AVE 228, STROVOLOS", "SPYROU KYPRIANOU 135, LIMASSOL"]
+        )
+        refresh_vendor_details(mock_db, identity_id)
+        assert "address" not in load_vendor_details(mock_db, identity_id)
+
+    def test_one_branch_in_several_spellings_keeps_the_most_frequent(self, mock_db):
+        from alibi.extraction.templates import refresh_vendor_details
+
+        identity_id = self._chain_documents(
+            mock_db,
+            [
+                "SPYROU KYPRIANOU 135",
+                "Spirou Kyprianou 135, Limassol",
+                "Spirou Kyprianou 135, Limassol",
+            ],
+        )
+        refresh_vendor_details(mock_db, identity_id)
+        assert load_vendor_details(mock_db, identity_id)["address"] == (
+            "Spirou Kyprianou 135, Limassol"
+        )
+
+    def test_stored_address_no_document_prints_is_not_replaced_by_another_branch(
+        self, mock_db
+    ):
+        from alibi.extraction.templates import refresh_vendor_details
+
+        identity_id = self._chain_documents(mock_db, ["SPYROU KYPRIANOU 135, LIMASSOL"])
+        from alibi.identities.store import get_identity, update_identity
+
+        identity = get_identity(mock_db, identity_id)
+        metadata = identity.get("metadata") or {}
+        metadata["vendor_details"] = {"address": "TSERIOU AVE 228, STROVOLOS"}
+        update_identity(mock_db, identity_id, metadata=metadata)
+        refresh_vendor_details(mock_db, identity_id)
+        assert load_vendor_details(mock_db, identity_id)["address"] == (
+            "TSERIOU AVE 228, STROVOLOS"
+        )
+
+    def test_chain_branches_sharing_number_and_city_do_not_flip(self, mock_db):
+        from datetime import date
+
+        from alibi.extraction.templates import refresh_vendor_details
+        from tests.test_historical import _seed_vendor
+
+        identity_id = self._chain_documents(
+            mock_db, ["10 Oxford Street, London W1D 1AA"]
+        )
+        refresh_vendor_details(mock_db, identity_id)
+        for day in (10, 11):
+            _seed_vendor(
+                mock_db,
+                "Chain",
+                registration="CY12345678X",
+                address="10 Regent Street, London SW1Y 4PE",
+                event_date=date(2026, 2, day),
+            )
+        refresh_vendor_details(mock_db, identity_id)
+        assert load_vendor_details(mock_db, identity_id)["address"] == (
+            "10 Oxford Street, London W1D 1AA"
+        )

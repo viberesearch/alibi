@@ -1,13 +1,20 @@
 """Tests for batch YAML CLI commands: lt yaml list / set-field / rename-vendor."""
 
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 import yaml
 from click.testing import CliRunner
 
 from alibi.cli import cli
-from alibi.extraction.yaml_cache import YAML_SUFFIX, YAML_VERSION, get_yaml_path
+from alibi.extraction.yaml_cache import (
+    YAML_SUFFIX,
+    YAML_VERSION,
+    get_yaml_path,
+    write_yaml_cache,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -180,6 +187,41 @@ class TestYamlList:
 class TestYamlSetField:
     """Tests for `lt yaml set-field`."""
 
+    @pytest.fixture(autouse=True)
+    def _db(self, db: Any) -> Any:
+        with patch("alibi.commands.yaml_ops.get_db", return_value=db):
+            yield db
+
+    def test_finds_yaml_in_type_folder(
+        self, runner: CliRunner, tmp_path: Path, db: Any
+    ) -> None:
+        """The YAML sits under system/receipt/, not the default system/unsorted/."""
+        from alibi.db import v2_store
+        from alibi.db.models import Document
+        from alibi.matching.duplicates import compute_file_hash
+
+        source = tmp_path / "IMG_0101.jpeg"
+        source.write_bytes(b"\xff\xd8\xff\xe0synthetic-set-field")
+        file_hash = compute_file_hash(source)
+        yaml_path = write_yaml_cache(
+            source, {"vendor": "OldName"}, "receipt", file_hash=file_hash
+        )
+        assert yaml_path is not None and not get_yaml_path(source).exists()
+        v2_store.store_document(
+            db,
+            Document(
+                id="doc-sf",
+                file_path=str(source.resolve()),
+                file_hash=file_hash,
+                yaml_path=str(yaml_path),
+            ),
+        )
+        result = runner.invoke(
+            cli, ["yaml", "set-field", str(source), "vendor", "NewName"]
+        )
+        assert result.exit_code == 0, result.output
+        assert yaml.safe_load(yaml_path.read_text())["vendor"] == "NewName"
+
     def test_sets_string_field(self, runner: CliRunner, tmp_path: Path) -> None:
         source = tmp_path / "receipt.jpg"
         _write_yaml(
@@ -249,6 +291,19 @@ class TestYamlSetField:
 
 class TestYamlRenameVendor:
     """Tests for `lt yaml rename-vendor`."""
+
+    def test_renames_yaml_in_type_folder(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        source = tmp_path / "IMG_0102.jpeg"
+        source.touch()
+        yaml_path = write_yaml_cache(source, {"vendor": "acme market"}, "receipt")
+        assert yaml_path is not None and not get_yaml_path(source).exists()
+        result = runner.invoke(
+            cli, ["yaml", "rename-vendor", str(tmp_path), "acme", "ACME Corp"]
+        )
+        assert result.exit_code == 0, result.output
+        assert yaml.safe_load(yaml_path.read_text())["vendor"] == "ACME Corp"
 
     def test_renames_matching_vendors(self, runner: CliRunner, tmp_path: Path) -> None:
         _write_yaml(

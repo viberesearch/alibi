@@ -419,3 +419,130 @@ class TestFinalizeIngestion:
         stamp.assert_called_once()
         categorize.assert_called_once()
         refresh.assert_called_once()
+
+    def test_reconcile_off_keeps_line_totals(self):
+        with (
+            patch(
+                "alibi.db.v2_store.get_facts_for_document",
+                return_value=[{"id": "fact-1"}],
+            ),
+            patch("alibi.services.reconcile.reconcile_fact") as reconcile,
+            patch("alibi.services.fx.stamp_fact_rate") as stamp,
+            patch("alibi.enrichment.categorize.enrich_pending_categories"),
+            patch(
+                "alibi.services.dedup.deduplicate_facts",
+                return_value=MagicMock(resolved=[], review=[]),
+            ),
+            patch("alibi.services.item_stars.refresh_item_stars_for_document"),
+        ):
+            ingestion._finalize_ingestion(MagicMock(), self._good(), reconcile=False)
+
+        reconcile.assert_not_called()
+        stamp.assert_called_once()
+
+
+class TestReingestFromYaml:
+    """A YAML re-ingest makes a new fact, which must get its EUR rate,
+    categories and analytics rows like an upload (2026-12-10: 38 re-ingested
+    facts were left without an EUR rate)."""
+
+    def test_finalizes_without_reconcile(self, tmp_path):
+        result = ProcessingResult(
+            success=True, file_path=tmp_path / "r.jpg", document_id="doc-1"
+        )
+        with (
+            patch(PIPELINE_TARGET) as pipeline,
+            patch.object(ingestion, "_finalize_ingestion") as finalize,
+        ):
+            pipeline.return_value.ingest_from_yaml.return_value = result
+            db = MagicMock()
+            ingestion.reingest_from_yaml(db, tmp_path / "r.jpg")
+
+        finalize.assert_called_once_with(db, result, reconcile=False)
+
+
+# ---------------------------------------------------------------------------
+# refresh_trip_context (trip pass after uploads)
+# ---------------------------------------------------------------------------
+
+TRIP_TARGET = "alibi.services.maintenance.reapply_trip_context"
+
+
+def _stored(path: Path) -> ProcessingResult:
+    return ProcessingResult(success=True, file_path=path, document_id="doc-1")
+
+
+class TestRefreshTripContext:
+    def test_single_upload_runs_one_pass(self, tmp_path):
+        doc = tmp_path / "receipt.jpg"
+        with (
+            patch(PIPELINE_TARGET) as MockPipeline,
+            patch(TRIP_TARGET) as trip,
+        ):
+            MockPipeline.return_value.process_file.return_value = _stored(doc)
+            db = MagicMock()
+            ingestion.process_file(db, doc)
+        trip.assert_called_once_with(db)
+
+    def test_caller_can_defer_the_pass(self, tmp_path):
+        doc = tmp_path / "receipt.jpg"
+        with (
+            patch(PIPELINE_TARGET) as MockPipeline,
+            patch(TRIP_TARGET) as trip,
+        ):
+            MockPipeline.return_value.process_file.return_value = _stored(doc)
+            ingestion.process_file(MagicMock(), doc, trip_context=False)
+        trip.assert_not_called()
+
+    def test_group_upload_runs_one_pass(self, tmp_path):
+        pages = [tmp_path / "p1.jpg", tmp_path / "p2.jpg"]
+        with (
+            patch(PIPELINE_TARGET) as MockPipeline,
+            patch(TRIP_TARGET) as trip,
+        ):
+            MockPipeline.return_value.process_document_group.return_value = _stored(
+                pages[0]
+            )
+            ingestion.process_document_group(MagicMock(), pages)
+        trip.assert_called_once()
+
+    def test_batch_runs_one_pass(self, tmp_path):
+        paths = [tmp_path / "a.jpg", tmp_path / "b.jpg"]
+        with (
+            patch(PIPELINE_TARGET) as MockPipeline,
+            patch(TRIP_TARGET) as trip,
+        ):
+            MockPipeline.return_value.process_batch.return_value = [
+                _stored(p) for p in paths
+            ]
+            ingestion.process_batch(MagicMock(), paths)
+        trip.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            ProcessingResult(success=False, file_path=Path("x.jpg")),
+            ProcessingResult(
+                success=True,
+                file_path=Path("x.jpg"),
+                document_id="d",
+                is_duplicate=True,
+            ),
+            ProcessingResult(success=True, file_path=Path("x.jpg")),
+        ],
+        ids=["failed", "duplicate", "no-document"],
+    )
+    def test_no_pass_without_a_new_document(self, result):
+        with patch(TRIP_TARGET) as trip:
+            ingestion.refresh_trip_context(MagicMock(), [result])
+        trip.assert_not_called()
+
+    def test_pass_failure_does_not_fail_the_upload(self, tmp_path):
+        doc = tmp_path / "receipt.jpg"
+        stored = _stored(doc)
+        with (
+            patch(PIPELINE_TARGET) as MockPipeline,
+            patch(TRIP_TARGET, side_effect=RuntimeError("locked")),
+        ):
+            MockPipeline.return_value.process_file.return_value = stored
+            assert ingestion.process_file(MagicMock(), doc) is stored

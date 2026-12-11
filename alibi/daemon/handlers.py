@@ -186,16 +186,19 @@ class DocumentHandler:
         Returns:
             ProcessingResult if re-ingested, None if skipped
         """
-        from alibi.extraction.yaml_cache import resolve_source_from_yaml
-        from alibi.services.ingestion import check_yaml_changed, reingest_from_yaml
+        from alibi.services.ingestion import (
+            check_yaml_changed,
+            reingest_from_yaml,
+            source_for_yaml,
+        )
 
-        resolved = resolve_source_from_yaml(yaml_path)
+        db = self._get_db()
+        resolved = source_for_yaml(db, yaml_path)
         if resolved is None:
             logger.warning(f"Cannot resolve source for YAML: {yaml_path}")
             return None
 
         source_path, is_group = resolved
-        db = self._get_db()
 
         if not check_yaml_changed(db, source_path, is_group):
             logger.debug(f"YAML unchanged, skipping: {yaml_path}")
@@ -230,34 +233,44 @@ class DocumentHandler:
     def on_yaml_deleted(self, yaml_path: Path) -> bool:
         """Handle .alibi.yaml deletion — cascade delete DB records.
 
+        Only a document whose recorded ``yaml_path`` is the deleted file is
+        removed. The file is gone when this runs, so its ``_meta`` cannot be
+        read; and a source path recorded in it could name another document
+        (same file name, or a stale copy of a moved original's YAML).
+
         Args:
             yaml_path: Path to the deleted .alibi.yaml file
 
         Returns:
             True if DB records were cleaned up, False otherwise
         """
-        from alibi.extraction.yaml_cache import resolve_source_from_yaml
         from alibi.db import v2_store
 
-        resolved = resolve_source_from_yaml(yaml_path)
-        if resolved is None:
-            logger.warning(f"Cannot resolve source for deleted YAML: {yaml_path}")
+        if yaml_path.exists():
+            # Recreated already (an editor saving by delete + write).
+            logger.debug(f"YAML exists again, not a deletion: {yaml_path}")
             return False
 
-        source_path, _is_group = resolved
         db = self._get_db()
-
-        doc = v2_store.get_document_by_path(db, str(source_path))
-        if doc is None:
-            logger.debug(f"No DB record for deleted YAML source: {source_path}")
+        candidates = {str(yaml_path), str(yaml_path.resolve())}
+        placeholders = ",".join("?" for _ in candidates)
+        docs = db.fetchall(
+            f"SELECT id, file_path FROM documents WHERE yaml_path IN ({placeholders})",
+            tuple(candidates),
+        )
+        if not docs:
+            logger.debug(f"No document records deleted YAML: {yaml_path}")
             return False
 
-        logger.info(
-            f"YAML deleted: removing DB records for {source_path.name} "
-            f"(doc {doc['id'][:8]})"
-        )
-        cleanup_result = v2_store.cleanup_document(db, doc["id"])
-        return bool(cleanup_result["cleaned"])
+        cleaned = False
+        for doc in docs:
+            logger.info(
+                f"YAML deleted: removing DB records for "
+                f"{Path(doc['file_path']).name} (doc {doc['id'][:8]})"
+            )
+            cleanup_result = v2_store.cleanup_document(db, doc["id"])
+            cleaned = cleaned or bool(cleanup_result["cleaned"])
+        return cleaned
 
     def on_document_error(self, path: Path, error: Exception) -> None:
         """Handle processing error.

@@ -9,13 +9,18 @@ from __future__ import annotations
 import json
 import logging
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import date
 from decimal import Decimal
 from typing import Any
 
 from alibi.db import item_stars
 from alibi.db.connection import DatabaseManager
-from alibi.normalizers.vendors import normalize_vendor_slug
+from alibi.normalizers.vendors import (
+    is_payment_intermediary,
+    normalize_vendor_slug,
+    sole_trader_names_match,
+)
 from alibi.db.models import (
     Atom,
     AtomType,
@@ -183,8 +188,8 @@ def store_fact(
         cursor.execute(
             "INSERT OR IGNORE INTO facts "
             "(id, cloud_id, fact_type, vendor, vendor_key, total_amount, currency, "
-            "country, event_date, event_time, payments, status) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "country, event_date, event_time, payments, status, items_unreliable) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 fact.id,
                 fact.cloud_id,
@@ -198,6 +203,7 @@ def store_fact(
                 fact.event_time,
                 json.dumps(fact.payments) if fact.payments else None,
                 fact.status.value,
+                1 if fact.items_unreliable else 0,
             ),
         )
         for item in items:
@@ -207,8 +213,9 @@ def store_fact(
                 "quantity, unit, unit_price, total_price, "
                 "brand, category, comparable_unit_price, comparable_unit, "
                 "barcode, unit_quantity, tax_rate, tax_type, "
-                "enrichment_source, enrichment_confidence, product_variant) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "enrichment_source, enrichment_confidence, product_variant, "
+                "comparable_name, category_path) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     item.id,
                     item.fact_id,
@@ -238,6 +245,20 @@ def store_fact(
                     item.enrichment_source,
                     item.enrichment_confidence,
                     item.product_variant,
+                    # Only confirmed values: the comparable_name collapse
+                    # derives from name_en is left to the enrichment passes,
+                    # as before.
+                    (
+                        item.comparable_name
+                        if "comparable_name" in item.confirmed_fields
+                        else None
+                    ),
+                    (
+                        item.category_path
+                        if "category_path" in item.confirmed_fields
+                        or item.enrichment_source in ("tip", "parser")
+                        else None
+                    ),
                 ),
             )
         # Update cloud status to collapsed
@@ -256,15 +277,24 @@ def store_fact(
 # ---------------------------------------------------------------------------
 
 
-def get_bundle_summaries(db: DatabaseManager) -> list[dict[str, Any]]:
+def get_bundle_summaries(
+    db: DatabaseManager, bundle_ids: list[str] | None = None
+) -> list[dict[str, Any]]:
     """Load existing bundle summaries with their atoms for cloud matching.
 
-    Uses a single JOIN query instead of N+1 per-bundle atom fetches.
+    Uses a single JOIN query instead of N+1 per-bundle atom fetches. With
+    ``bundle_ids``, only those bundles.
 
     Returns list of dicts with:
         - bundle_id, bundle_type, cloud_id
         - atoms: list of atom dicts (atom_type, data)
     """
+    where, params = "", ()  # type: tuple[str, tuple[Any, ...]]
+    if bundle_ids is not None:
+        if not bundle_ids:
+            return []
+        where = f"WHERE b.id IN ({','.join('?' for _ in bundle_ids)}) "
+        params = tuple(bundle_ids)
     rows = db.fetchall(
         "SELECT b.id AS bundle_id, b.bundle_type, cb.cloud_id, "
         "a.atom_type, a.data "
@@ -272,8 +302,9 @@ def get_bundle_summaries(db: DatabaseManager) -> list[dict[str, Any]]:
         "LEFT JOIN cloud_bundles cb ON b.id = cb.bundle_id "
         "LEFT JOIN bundle_atoms ba ON b.id = ba.bundle_id "
         "LEFT JOIN atoms a ON ba.atom_id = a.id "
+        f"{where}"  # nosec B608
         "ORDER BY b.created_at, b.id",
-        (),
+        params,
     )
 
     bundles_map: dict[str, dict[str, Any]] = {}
@@ -301,21 +332,49 @@ def get_bundle_summaries(db: DatabaseManager) -> list[dict[str, Any]]:
     return [bundles_map[bid] for bid in bundle_order]
 
 
+def _intermediary_bundle_ids(db: DatabaseManager) -> set[str]:
+    """Bundle IDs whose vendor atom names a card acquirer / payment processor."""
+    rows = db.fetchall(
+        "SELECT ba.bundle_id, a.data FROM bundle_atoms ba "
+        "JOIN atoms a ON ba.atom_id = a.id "
+        "WHERE a.atom_type = 'vendor'",
+        (),
+    )
+    found: set[str] = set()
+    for row in rows:
+        data = row["data"]
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+        name = data.get("name") if isinstance(data, dict) else None
+        if name and is_payment_intermediary(str(name)):
+            found.add(row["bundle_id"])
+    return found
+
+
 def _bundle_ids_for_vendor_name(
-    db: DatabaseManager, vendor_name: str | None
+    db: DatabaseManager,
+    vendor_name: str | None,
+    vendor_legal_name: str | None = None,
 ) -> set[str]:
-    """Bundle IDs whose vendor atom normalizes to the same slug as vendor_name.
+    """Bundle IDs whose vendor atom names the same merchant as vendor_name.
 
     Name normalization (slugging, legal-suffix stripping) can't be expressed as
     reliable SQL LIKE on the raw atom JSON, so we normalize in Python. Matches
     exact normalized slug or substring containment (>= 4 chars) — e.g. "LIDL"
-    against "LIDL Cyprus" — to tolerate trade/legal-name variation. Caller scope
-    is small (one batch's vendors), so the full vendor-atom scan is cheap.
+    against "LIDL Cyprus" — to tolerate trade/legal-name variation. Both the
+    trade name and the legal name are compared on each side, and sole traders
+    match across initials and full names, so a goods receipt headed by a brand
+    still finds the fiscal receipt that prints only the legal entity. This
+    loads and slugs every vendor atom in the database on each call, so its cost
+    grows with the whole archive, not with the batch.
     """
-    if not vendor_name:
-        return set()
-    target = normalize_vendor_slug(vendor_name)
-    if not target:
+    queries = [n for n in (vendor_name, vendor_legal_name) if n and str(n).strip()]
+    targets = [(q, normalize_vendor_slug(q)) for q in queries]
+    targets = [(q, t) for q, t in targets if t]
+    if not targets:
         return set()
 
     rows = db.fetchall(
@@ -332,22 +391,102 @@ def _bundle_ids_for_vendor_name(
                 data = json.loads(data)
             except json.JSONDecodeError:
                 continue
-        name = data.get("name") if isinstance(data, dict) else None
-        if not name:
+        if not isinstance(data, dict):
             continue
-        slug = normalize_vendor_slug(str(name))
-        if not slug:
-            continue
-        shorter, longer = (target, slug) if len(target) <= len(slug) else (slug, target)
-        if slug == target or (len(shorter) >= 4 and shorter in longer):
-            matched.add(row["bundle_id"])
+        for key in ("name", "legal_name"):
+            name = data.get(key)
+            if not name:
+                continue
+            slug = normalize_vendor_slug(str(name))
+            if not slug:
+                continue
+            for query, target in targets:
+                shorter, longer = (
+                    (target, slug) if len(target) <= len(slug) else (slug, target)
+                )
+                if (
+                    slug == target
+                    or (len(shorter) >= 4 and shorter in longer)
+                    or sole_trader_names_match(query, str(name))
+                ):
+                    matched.add(row["bundle_id"])
     return matched
+
+
+def add_tip_atom(db: DatabaseManager, bundle_id: str, tip: Decimal) -> None:
+    """Give a card slip's bundle a "Tip" item atom (one per bundle).
+
+    Set when the slip was matched to its receipt through a tip (see
+    ``alibi.clouds.formation.tip_between``): the purchase then lists the
+    receipt's items plus the tip, and they add up to what was paid. Its
+    category is ``adjustment > tip``. An existing tip atom gets the new value.
+    """
+    import json as _json
+    from uuid import uuid4
+
+    row = db.fetchone("SELECT document_id FROM bundles WHERE id = ?", (bundle_id,))
+    if row is None:
+        return
+    value = str(tip.quantize(Decimal("0.01")))
+    data = {
+        "name": "Tip",
+        "quantity": "1",
+        "unit": "pcs",
+        "unit_price": value,
+        "total_price": value,
+        "category": "Tip",
+        "tip": True,
+    }
+    current = db.fetchone(
+        "SELECT a.id FROM bundle_atoms ba JOIN atoms a ON a.id = ba.atom_id "
+        "WHERE ba.bundle_id = ? AND a.atom_type = 'item' "
+        "AND json_extract(a.data, '$.tip') = 1",
+        (bundle_id,),
+    )
+    with db.transaction() as cur:
+        if current is not None:
+            cur.execute(
+                "UPDATE atoms SET data = ? WHERE id = ?",
+                (_json.dumps(data), current["id"]),
+            )
+            return
+        atom_id = str(uuid4())
+        cur.execute(
+            "INSERT INTO atoms (id, document_id, atom_type, data) VALUES (?, ?, 'item', ?)",
+            (atom_id, row["document_id"], _json.dumps(data)),
+        )
+        cur.execute(
+            "INSERT INTO bundle_atoms (bundle_id, atom_id, role) VALUES (?, ?, ?)",
+            (bundle_id, atom_id, "basket_item"),
+        )
+
+
+def get_bundle_summaries_on_date(
+    db: DatabaseManager, event_date: str, bundle_types: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    """Bundles of the given types dated ``event_date`` (YYYY-MM-DD).
+
+    Widens cloud formation's candidates for tip matching: a card slip printed
+    under the legal name and its receipt under the trade name share no name
+    or tax id, only the day, the time and the amounts.
+    """
+    marks = ",".join("?" for _ in bundle_types)
+    rows = db.fetchall(
+        "SELECT DISTINCT b.id AS bundle_id FROM bundles b "
+        "JOIN bundle_atoms ba ON ba.bundle_id = b.id "
+        "JOIN atoms a ON a.id = ba.atom_id "
+        f"WHERE b.bundle_type IN ({marks}) AND a.atom_type = 'datetime' "  # nosec B608
+        "AND substr(json_extract(a.data, '$.value'), 1, 10) = ?",
+        (*bundle_types, event_date),
+    )
+    return get_bundle_summaries(db, [r["bundle_id"] for r in rows])
 
 
 def get_bundle_summaries_for_vendor(
     db: DatabaseManager,
     vendor_key: str | None = None,
     vendor_name: str | None = None,
+    vendor_legal_name: str | None = None,
 ) -> list[dict[str, Any]]:
     """Load bundle summaries pre-filtered by vendor.
 
@@ -369,6 +508,9 @@ def get_bundle_summaries_for_vendor(
         vendor_key: Vendor registration key (VAT number etc.).
         vendor_name: Normalized vendor name; widens the candidate set to other
             bundles with the same normalized vendor when a key is present.
+        vendor_legal_name: Legal name of the vendor; widens the candidate set
+            the same way, so a twin printed under a different trade name (and
+            without the registration ID) is still compared.
 
     Returns:
         Same format as get_bundle_summaries().
@@ -393,13 +535,18 @@ def get_bundle_summaries_for_vendor(
     matching_ids = {row["bundle_id"] for row in matching_rows}
 
     # Widen by normalized vendor name so OCR-variant keys still get compared.
-    matching_ids |= _bundle_ids_for_vendor_name(db, vendor_name)
+    matching_ids |= _bundle_ids_for_vendor_name(db, vendor_name, vendor_legal_name)
 
     if not matching_ids:
         # No existing bundles share this vendor at all — caller will create a
         # new cloud anyway, but fall back to full set so that other matching
         # signals (name, amount, date) still get a chance.
         return get_bundle_summaries(db)
+
+    # A card slip names the acquirer bank, never the merchant or its tax id, so
+    # a vendor filter hides it from the receipt of the same purchase whenever
+    # the slip was stored first. Formation scores those pairs on amount + date.
+    matching_ids |= _intermediary_bundle_ids(db)
 
     # Now fetch full summaries only for matching bundles
     placeholders = ",".join("?" * len(matching_ids))
@@ -545,12 +692,21 @@ def get_fact_items(db: DatabaseManager, fact_id: str) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def get_reliable_fact_items(db: DatabaseManager, fact_id: str) -> list[dict[str, Any]]:
+    """Items of a fact for item-level analytics (none for ``items_unreliable``)."""
+    rows = db.fetchall(
+        "SELECT * FROM reliable_fact_items WHERE fact_id = ? ORDER BY name",
+        (fact_id,),
+    )
+    return [dict(r) for r in rows]
+
+
 def list_fact_items_uncategorized(
     db: DatabaseManager, limit: int = 100
 ) -> list[dict[str, Any]]:
     """Get fact_items that have no category assigned."""
     rows = db.fetchall(
-        """SELECT fi.* FROM fact_items fi
+        """SELECT fi.* FROM reliable_fact_items fi
         WHERE (fi.category IS NULL OR fi.category = '')
         ORDER BY fi.id
         LIMIT ?""",
@@ -1001,16 +1157,13 @@ def migrate_fact_annotations(
     Re-collapse assigns the fact a fresh id, which would orphan user-provided
     annotations (e.g. map_url locations sent via the Telegram bot). Call after
     the successor fact has been stored. Returns the number of rows moved.
+
+    A row the successor already carries is not copied, and a fact keeps one
+    location pin (the newest): see ``annotations.store.move_fact_annotations``.
     """
-    if old_fact_id == new_fact_id:
-        return 0
-    with db.transaction() as cursor:
-        cursor.execute(
-            "UPDATE annotations SET target_id = ? "
-            "WHERE target_type = 'fact' AND target_id = ?",
-            (new_fact_id, old_fact_id),
-        )
-        return cursor.rowcount
+    from alibi.annotations.store import move_fact_annotations
+
+    return move_fact_annotations(db, old_fact_id, new_fact_id)
 
 
 def delete_fact_items(db: DatabaseManager, item_ids: list[str]) -> int:
@@ -1410,92 +1563,186 @@ def get_known_vendor_names(
     return sorted(name_counts, key=lambda n: name_counts[n], reverse=True)
 
 
-def find_matching_fact_vendors(
-    db: DatabaseManager,
-    vendor_name: str,
-) -> list[str]:
-    """Find known vendor names that fuzzy-match the given name.
+def _same_slug_fact_vendors(db: DatabaseManager, vendor_name: str) -> list[str]:
+    """Distinct ``facts.vendor`` values that normalize to the same name.
 
-    Fallback for when no registration ID is available. Searches the
-    facts table for vendors with similar names (case-insensitive substring).
-
-    Returns distinct vendor names ordered by frequency (most common first).
+    Equal after ``normalize_vendor_slug`` (case, punctuation, legal suffix), not
+    a substring: "MM" is not "JIMMYS SUPERMARKET", "LIDL" is not "LIDL Cyprus".
+    Most common first.
     """
-    # Use LIKE for substring matching
+    from alibi.normalizers.vendors import normalize_vendor_slug
+
+    slug = normalize_vendor_slug(vendor_name)
+    if not slug:
+        return []
     rows = db.fetchall(
         """
         SELECT vendor, COUNT(*) AS cnt
         FROM facts
-        WHERE vendor IS NOT NULL
-          AND LOWER(vendor) LIKE ?
+        WHERE vendor IS NOT NULL AND vendor != ''
         GROUP BY vendor
         ORDER BY cnt DESC
         """,
-        (f"%{vendor_name.lower()}%",),
+        (),
     )
-    return [r["vendor"] for r in rows]
+    return [r["vendor"] for r in rows if normalize_vendor_slug(r["vendor"]) == slug]
+
+
+def find_matching_fact_vendors(
+    db: DatabaseManager,
+    vendor_name: str,
+) -> list[str]:
+    """Find known vendor names that are the given name, spelled differently.
+
+    Fallback for when no registration ID is available: facts whose vendor
+    normalizes to the same slug (case, punctuation, legal suffix). A longer or
+    shorter name that merely contains this one is a different vendor.
+
+    Returns distinct vendor names ordered by frequency (most common first).
+    """
+    return _same_slug_fact_vendors(db, vendor_name)
+
+
+def _vendor_scope(
+    db: DatabaseManager,
+    vendor_name: str | None,
+    vendor_keys: Sequence[str] | None,
+) -> tuple[str, tuple[Any, ...]]:
+    """SQL condition (on ``facts f``) and params for "facts of this vendor".
+
+    A registered vendor is its vendor keys alone: a fact with the same name and
+    another registration is another company. Without a registration (only
+    ``noid_`` keys, or none), facts of the same name also count; that is the
+    clustering evidence names give, and it never reaches across to a registered
+    vendor's keys.
+    """
+    keys = [k for k in (vendor_keys or ()) if k]
+    registered = any(not k.upper().startswith("NOID_") for k in keys)
+    clauses: list[str] = []
+    params: list[Any] = []
+    if keys:
+        clauses.append(f"f.vendor_key IN ({','.join('?' * len(keys))})")
+        params.extend(keys)
+    if not registered and vendor_name:
+        names = _same_slug_fact_vendors(db, vendor_name)
+        if names:
+            clauses.append(f"f.vendor IN ({','.join('?' * len(names))})")
+            params.extend(names)
+    if not clauses:
+        return "0", ()
+    return "(" + " OR ".join(clauses) + ")", tuple(params)
 
 
 def get_known_product_names_for_vendor(
     db: DatabaseManager,
     vendor_name: str,
+    vendor_keys: Sequence[str] | None = None,
+    min_count: int = 1,
 ) -> list[str]:
-    """Get historical product names purchased from a vendor.
+    """Get historical product names purchased from one vendor.
 
-    Looks up fact_items for facts matching the vendor (case-insensitive
-    substring). Returns distinct normalized product names.
+    Looks up fact_items of the vendor's facts (see ``_vendor_scope``).
+    Returns distinct normalized product names, each seen on at least
+    ``min_count`` item rows.
     """
+    where, params = _vendor_scope(db, vendor_name, vendor_keys)
     rows = db.fetchall(
-        """
-        SELECT DISTINCT fi.name_normalized
-        FROM fact_items fi
+        f"""
+        SELECT fi.name_normalized
+        FROM reliable_fact_items fi
         JOIN facts f ON fi.fact_id = f.id
-        WHERE LOWER(f.vendor) LIKE ?
+        WHERE {where}
           AND fi.name_normalized IS NOT NULL
           AND fi.name_normalized != ''
+        GROUP BY fi.name_normalized
+        HAVING COUNT(*) >= ?
         ORDER BY fi.name_normalized
         """,
-        (f"%{vendor_name.lower()}%",),
+        (*params, min_count),
     )
     return [r["name_normalized"] for r in rows]
 
 
-def get_vendor_details_history(
+def get_vendor_item_names(
     db: DatabaseManager,
-    vendor_name: str,
-) -> dict[str, list[str]]:
-    """Get historical vendor details (address, phone, website) for a vendor.
+    vendor_name: str | None,
+    vendor_keys: Sequence[str] | None = None,
+) -> dict[str, int]:
+    """Every item name one vendor's facts carry, lower-cased, with its row count.
 
-    Returns dict mapping field name to list of known values (most common first).
-    Matches vendor by name (case-insensitive substring on facts table).
+    The stored name and its normalized form, both: the spelling the vendor
+    prints is what a respelling must not touch, and the count says how well a
+    spelling is established (one stray row may itself be an OCR misread).
     """
-    # Find vendor atoms via facts for this vendor
+    where, params = _vendor_scope(db, vendor_name, vendor_keys)
     rows = db.fetchall(
-        """
-        SELECT a.data
+        f"""
+        SELECT fi.name, fi.name_normalized
+        FROM reliable_fact_items fi
+        JOIN facts f ON fi.fact_id = f.id
+        WHERE {where}
+        """,
+        params,
+    )
+    counts: dict[str, int] = defaultdict(int)
+    for r in rows:
+        row_names = {
+            str(v).strip().lower()
+            for v in (r["name"], r["name_normalized"])
+            if v and str(v).strip()
+        }
+        for name in row_names:
+            counts[name] += 1
+    return dict(counts)
+
+
+_VENDOR_DETAIL_ATOM_FIELDS = ("address", "phone", "website", "vat_number", "tax_id")
+
+
+def _vendor_atoms_of_facts(
+    db: DatabaseManager,
+    where: str,
+    params: tuple[Any, ...],
+) -> list[tuple[dict[str, Any], str]]:
+    """Vendor atom data and the fact's date, for the facts matching ``where``."""
+    rows = db.fetchall(
+        f"""
+        SELECT a.data, COALESCE(f.event_date, '') AS event_date
         FROM atoms a
         JOIN bundle_atoms ba ON a.id = ba.atom_id
         JOIN bundles b ON ba.bundle_id = b.id
         JOIN cloud_bundles cb ON b.id = cb.bundle_id
         JOIN facts f ON cb.cloud_id = f.cloud_id
         WHERE a.atom_type = 'vendor'
-          AND LOWER(f.vendor) LIKE ?
+          AND {where}
         """,
-        (f"%{vendor_name.lower()}%",),
+        params,
     )
-
-    details: dict[str, dict[str, int]] = {
-        "address": defaultdict(int),
-        "phone": defaultdict(int),
-        "website": defaultdict(int),
-        "vat_number": defaultdict(int),
-        "tax_id": defaultdict(int),
-    }
-
+    out: list[tuple[dict[str, Any], str]] = []
     for row in rows:
         data = row["data"]
         if isinstance(data, str):
             data = json.loads(data)
+        out.append((data, str(row["event_date"])))
+    return out
+
+
+def get_vendor_details_history(
+    db: DatabaseManager,
+    vendor_name: str,
+    vendor_keys: Sequence[str] | None = None,
+) -> dict[str, list[str]]:
+    """Get historical vendor details (address, phone, website) for a vendor.
+
+    Returns dict mapping field name to list of known values (most common first).
+    The vendor is its vendor keys (a registered vendor) or its exact name (see
+    ``_vendor_scope``), never a name that merely contains this one.
+    """
+    where, params = _vendor_scope(db, vendor_name, vendor_keys)
+    details: dict[str, dict[str, int]] = {
+        f: defaultdict(int) for f in _VENDOR_DETAIL_ATOM_FIELDS
+    }
+    for data, _date in _vendor_atoms_of_facts(db, where, params):
         for field_name in details:
             val = (data.get(field_name) or "").strip()
             if val:
@@ -1503,12 +1750,34 @@ def get_vendor_details_history(
 
     result: dict[str, list[str]] = {}
     for field_name, counts in details.items():
-        if counts:
-            result[field_name] = sorted(counts, key=lambda v: counts[v], reverse=True)
-        else:
-            result[field_name] = []
-
+        result[field_name] = sorted(counts, key=lambda v: counts[v], reverse=True)
     return result
+
+
+def get_vendor_detail_votes(
+    db: DatabaseManager,
+    vendor_keys: Sequence[str],
+) -> dict[str, dict[str, tuple[int, str]]]:
+    """Printed vendor details of the facts under these vendor keys, as votes.
+
+    Maps a detail (address, phone, website, vat_number, tax_id) to
+    ``{value: (document count, latest fact date)}``. Only keys: a name never
+    pulls in another vendor's documents.
+    """
+    keys = [k for k in vendor_keys if k]
+    votes: dict[str, dict[str, tuple[int, str]]] = {
+        f: {} for f in _VENDOR_DETAIL_ATOM_FIELDS
+    }
+    if not keys:
+        return votes
+    where = f"f.vendor_key IN ({','.join('?' * len(keys))})"
+    for data, fact_date in _vendor_atoms_of_facts(db, where, tuple(keys)):
+        for field_name in votes:
+            val = str(data.get(field_name) or "").strip()
+            if val:
+                count, latest = votes[field_name].get(val, (0, ""))
+                votes[field_name][val] = (count + 1, max(latest, fact_date))
+    return votes
 
 
 def get_facts_by_vendor_key(
@@ -1521,27 +1790,6 @@ def get_facts_by_vendor_key(
         (vendor_key,),
     )
     return [dict(r) for r in rows]
-
-
-def backfill_vendor_keys(
-    db: DatabaseManager,
-    old_key: str,
-    new_key: str,
-) -> int:
-    """Update all facts with old_key to new_key.
-
-    Used when a registration ID is discovered for a vendor that previously
-    only had a name-hash key.
-
-    Returns the number of facts updated.
-    """
-    cursor = db.execute(
-        "UPDATE facts SET vendor_key = ? WHERE vendor_key = ?",
-        (new_key, old_key),
-    )
-    db.get_connection().commit()
-    count: int = cursor.rowcount
-    return count
 
 
 def get_canonical_unit_quantity(
@@ -1572,7 +1820,7 @@ def get_canonical_unit_quantity(
     ) -> dict[str, Any] | None:
         sql = (
             "SELECT fi.unit_quantity, fi.unit, COUNT(*) as freq"
-            " FROM fact_items fi"
+            " FROM reliable_fact_items fi"
             " JOIN facts f ON fi.fact_id = f.id"
             f" WHERE {_BASE_WHERE} AND {extra_where}"
             " GROUP BY fi.unit_quantity, fi.unit"
@@ -1612,7 +1860,7 @@ def get_canonical_unit_quantity(
     # Level 3: any vendor, name/barcode match only
     sql = (
         "SELECT fi.unit_quantity, fi.unit, COUNT(*) as freq"
-        " FROM fact_items fi"
+        " FROM reliable_fact_items fi"
         " JOIN facts f ON fi.fact_id = f.id"
         f" WHERE {_BASE_WHERE}"
         " GROUP BY fi.unit_quantity, fi.unit"
@@ -1661,7 +1909,7 @@ def get_canonical_comparable_name(
     ) -> dict[str, Any] | None:
         sql = (
             "SELECT fi.comparable_name, COUNT(*) as freq"
-            " FROM fact_items fi"
+            " FROM reliable_fact_items fi"
             " JOIN facts f ON fi.fact_id = f.id"
             f" WHERE {_BASE_WHERE} AND {extra_where}"
             " GROUP BY fi.comparable_name"
@@ -1700,7 +1948,7 @@ def get_canonical_comparable_name(
     # Level 3: any vendor, name/barcode match only
     sql = (
         "SELECT fi.comparable_name, COUNT(*) as freq"
-        " FROM fact_items fi"
+        " FROM reliable_fact_items fi"
         " JOIN facts f ON fi.fact_id = f.id"
         f" WHERE {_BASE_WHERE}"
         " GROUP BY fi.comparable_name"
@@ -1844,3 +2092,70 @@ def get_corrections_by_vendor(
         (vendor_key, limit),
     )
     return [dict(row) for row in rows]
+
+
+def find_possible_misdated_pairs(db: DatabaseManager) -> list[dict[str, Any]]:
+    """Receipt-only and slip-only facts that may be one payment with a day
+    misread (read-only audit).
+
+    Cloud formation joins such a pair only with printed proof (see
+    ``formation._misdated_pair``); the rest stay two facts. This lists the
+    candidates for the owner: one receipt-only and one slip-only cloud, the
+    same registration, the same amount, one calendar day apart, and the times
+    of day at most 20 minutes apart.
+    """
+    from alibi.clouds.formation import (
+        BundleSummary,
+        _parse_hhmm,
+        _same_registration_exactly,
+        extract_bundle_summary,
+    )
+
+    singles = db.fetchall(
+        "SELECT cloud_id FROM bundles WHERE cloud_id IS NOT NULL "
+        "GROUP BY cloud_id HAVING COUNT(*) = 1"
+    )
+    single_ids = {r["cloud_id"] for r in singles}
+    receipts: list[BundleSummary] = []
+    slips: list[BundleSummary] = []
+    for raw in get_bundle_summaries(db):
+        if raw["cloud_id"] not in single_ids:
+            continue
+        kind = BundleType(raw["bundle_type"])
+        if kind not in (BundleType.BASKET, BundleType.PAYMENT_RECORD):
+            continue
+        summary = extract_bundle_summary(
+            raw["bundle_id"], kind, raw["atoms"], raw["cloud_id"]
+        )
+        if summary.event_date is None or summary.amount is None:
+            continue
+        (receipts if kind == BundleType.BASKET else slips).append(summary)
+
+    pairs: list[dict[str, Any]] = []
+    for receipt in receipts:
+        for slip in slips:
+            if (
+                slip.amount != receipt.amount
+                or receipt.event_date is None
+                or slip.event_date is None
+                or abs((receipt.event_date - slip.event_date).days) != 1
+                or not _same_registration_exactly(receipt, slip)
+            ):
+                continue
+            tr = _parse_hhmm(receipt.event_time or "")
+            ts = _parse_hhmm(slip.event_time or "")
+            if tr is None or ts is None or abs(tr - ts) > 20:
+                continue
+            pairs.append(
+                {
+                    "receipt_bundle": receipt.bundle_id,
+                    "slip_bundle": slip.bundle_id,
+                    "receipt_cloud": receipt.cloud_id,
+                    "slip_cloud": slip.cloud_id,
+                    "vendor": receipt.vendor,
+                    "amount": str(receipt.amount),
+                    "receipt_at": f"{receipt.event_date} {receipt.event_time}",
+                    "slip_at": f"{slip.event_date} {slip.event_time}",
+                }
+            )
+    return pairs

@@ -405,7 +405,7 @@ def enrich_pending_attributes(
     rows = db.fetchall(
         "SELECT fi.id, fi.name, fi.comparable_name, fi.brand, fi.quantity, "
         "       fi.total_price, fi.unit_quantity, fi.product_variant, f.vendor "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE fi.attributes IS NULL "
         "AND fi.name IS NOT NULL AND fi.name != '' "

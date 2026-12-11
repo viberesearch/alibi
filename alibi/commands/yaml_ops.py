@@ -156,10 +156,11 @@ def yaml_list(inbox: str | None, doc_type: str | None, vendor: str | None) -> No
 @click.argument("field")
 @click.argument("value")
 def yaml_set_field(path: str, field: str, value: str) -> None:
-    """Set a field in a specific .alibi.yaml sidecar.
+    """Set a field in a document's .alibi.yaml.
 
     PATH is the path to the source document (e.g. receipt.jpg), not the
-    YAML file itself.  The YAML sidecar must already exist alongside it.
+    YAML file itself. The YAML is the one recorded on the document, or one
+    in the YAML store that records this file's hash or path.
 
     VALUE is always parsed as a string; numeric values will be stored as
     strings unless the field already contained a number.
@@ -172,16 +173,16 @@ def yaml_set_field(path: str, field: str, value: str) -> None:
     """
     from pathlib import Path as P
 
-    from alibi.extraction.yaml_cache import get_yaml_path
-    from alibi.services.ingestion import patch_yaml_field
+    from alibi.services.ingestion import find_document_yaml, patch_yaml_field
 
     source_path = P(path)
 
-    # Validate YAML exists (checks yaml_store then sidecar)
+    # The document's own YAML (recorded on the document, else found in the
+    # store by stem and file hash), under its user and type folders.
     is_group = source_path.is_dir()
-    yaml_path = get_yaml_path(source_path, is_group=is_group)
-    if not yaml_path.exists():
-        console.print(f"[red]No YAML sidecar found for:[/red] {source_path}")
+    yaml_path = find_document_yaml(get_db(), source_path, is_group=is_group)
+    if yaml_path is None:
+        console.print(f"[red]No YAML found for:[/red] {source_path}")
         raise click.Abort()
 
     # Try to coerce value to a number if it looks like one
@@ -194,7 +195,7 @@ def yaml_set_field(path: str, field: str, value: str) -> None:
     except ValueError:
         pass  # Keep as string
 
-    modified = patch_yaml_field(source_path, field, coerced_value)
+    modified = patch_yaml_field(yaml_path, field, coerced_value)
 
     if modified:
         console.print(
@@ -242,7 +243,8 @@ def yaml_rename_vendor(inbox: str, old_name: str, new_name: str, dry_run: bool) 
     inbox_path = P(inbox)
 
     # Collect all matches
-    matches: list[tuple[P, str, str]] = []  # (source_path, vendor_field, current_value)
+    # (yaml_path, source_path, vendor_field, current_value)
+    matches: list[tuple[P, P, str, str]] = []
 
     for yaml_path in scan_yaml_store():
         try:
@@ -271,7 +273,7 @@ def yaml_rename_vendor(inbox: str, old_name: str, new_name: str, dry_run: bool) 
         if resolved is None:
             continue
         source_path, _is_group = resolved
-        matches.append((source_path, vendor_field, current))
+        matches.append((yaml_path, source_path, vendor_field, current))
 
     if not matches:
         console.print(
@@ -288,7 +290,7 @@ def yaml_rename_vendor(inbox: str, old_name: str, new_name: str, dry_run: bool) 
     table.add_column("Field", style="dim")
     table.add_column("Current Vendor", style="yellow", max_width=30)
 
-    for source_path, vendor_field, current in matches:
+    for _yaml_path, source_path, vendor_field, current in matches:
         table.add_row(source_path.name[:40], vendor_field, current[:30])
 
     console.print(table)
@@ -301,8 +303,8 @@ def yaml_rename_vendor(inbox: str, old_name: str, new_name: str, dry_run: bool) 
     # Apply renames
     updated = 0
     failed = 0
-    for source_path, vendor_field, _current in matches:
-        ok = patch_yaml_field(source_path, vendor_field, new_name)
+    for yaml_path, source_path, vendor_field, _current in matches:
+        ok = patch_yaml_field(yaml_path, vendor_field, new_name)
         if ok:
             updated += 1
         else:

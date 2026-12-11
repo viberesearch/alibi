@@ -214,7 +214,7 @@ class BudgetService:
             SELECT COALESCE(fi.category, 'uncategorized') AS category,
                    SUM(fi.total_price) AS total_amount,
                    f.currency
-            FROM fact_items fi
+            FROM reliable_fact_items fi
             JOIN facts f ON fi.fact_id = f.id
             WHERE strftime('%Y-%m', f.event_date) = ?
               AND f.fact_type IN ('purchase', 'subscription_payment')

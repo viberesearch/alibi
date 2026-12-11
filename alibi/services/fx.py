@@ -63,7 +63,17 @@ def _fetch_frankfurter(currency: str, date_str: str) -> float | None:
             )
             return None
         return float(rate)
-    except Exception:  # network, HTTP, JSON, value — all non-fatal
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            # The ECB does not publish this currency (RUB since 2022): the CBR
+            # fallback serves it, so this is expected, not a failure.
+            logger.info(
+                "Frankfurter has no %s rate for %s; trying the CBR", currency, date_str
+            )
+        else:
+            logger.warning("FX rate fetch failed for %s %s: %s", currency, date_str, e)
+        return None
+    except Exception:  # network, JSON, value — all non-fatal
         logger.warning(
             "FX rate fetch failed for %s %s", currency, date_str, exc_info=True
         )

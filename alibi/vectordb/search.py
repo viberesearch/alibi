@@ -140,7 +140,7 @@ def sql_search(
         """
         SELECT fi.id, fi.name, fi.quantity, fi.total_price,
                fi.category, fi.brand, f.vendor, f.event_date
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         LEFT JOIN facts f ON fi.fact_id = f.id
         WHERE (LOWER(fi.name) LIKE ? OR LOWER(COALESCE(fi.brand, '')) LIKE ?
                OR LOWER(COALESCE(fi.category, '')) LIKE ?)

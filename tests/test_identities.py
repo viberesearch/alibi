@@ -525,3 +525,85 @@ class TestEnsureVendorIdentityCanonicalName:
         assert identity is not None
         assert identity["canonical_name"] == normalize_vendor(new_name)
         assert identity["canonical_name"] != "Med Hospital"
+
+
+class TestExactVendorIdentityId:
+    """Exact-member lookup that cloud formation uses (no fuzzy passes)."""
+
+    def test_merged_label_name_resolves_to_company(self, db):
+        company = store.create_identity(db, "vendor", "M.Y.R Cyprus Solutions")
+        store.add_member(db, company, "vendor_key", "60006257B")
+        store.add_member(db, company, "name", "Multicook")  # merged terminal label
+        assert matching.exact_vendor_identity_id(db, "60006257B") == company
+        assert (
+            matching.exact_vendor_identity_id(db, "noid_345c47a1c6", "Multicook")
+            == company
+        )
+
+    def test_name_two_identities_hold_is_ambiguous(self, db):
+        for key in ("10000001A", "10000002B"):
+            ident = store.create_identity(db, "vendor", "Kiosk")
+            store.add_member(db, ident, "vendor_key", key)
+            store.add_member(db, ident, "name", "KIOSK")
+        assert matching.exact_vendor_identity_id(db, None, "KIOSK") is None
+
+    def test_names_the_system_learned_do_not_count(self, db):
+        # A generic name absorbed by one registered merchant must not pair
+        # other shops' VAT-less slips with it.
+        matching.ensure_vendor_identity(db, "ALPHA STORES", "10370773Q")
+        matching.ensure_vendor_identity(db, "MINI MARKET", "10370773Q")
+        assert matching.exact_vendor_identity_id(db, None, "MINI MARKET") is None
+
+    def test_unknown_or_near_name_is_none(self, db):
+        ident = store.create_identity(db, "vendor", "Nomad")
+        store.add_member(db, ident, "name", "NOMAD BREAD & COFFEE")
+        assert matching.exact_vendor_identity_id(db, None, "NOMAD BREAD") is None
+        assert matching.exact_vendor_identity_id(db, "99999999Z") is None
+
+
+class TestLinkVendorLabel:
+    """The owner links a card-terminal label to the merchant (2026-12-10)."""
+
+    def _company(self, db):
+        ident = store.create_identity(db, "vendor", "M Y R Cyprus Solutions")
+        store.add_member(db, ident, "vendor_key", "60006257B")
+        store.add_member(db, ident, "vat_number", "60006257B")
+        return ident
+
+    def test_label_slip_resolves_to_company_after_link(self, db):
+        from alibi.services.identity import link_vendor_label
+
+        company = self._company(db)
+        label = matching.ensure_vendor_identity(db, vendor_name="Multicook")
+        assert label != company  # name-only and registered never mix by name
+        assert link_vendor_label(db, company, "Multicook") == 1
+        assert store.get_identity(db, label) is None  # merged away
+        # The next slip printing only the label is the company's, not a new identity.
+        assert matching.ensure_vendor_identity(db, vendor_name="Multicook") == company
+        assert matching.exact_vendor_identity_id(db, None, "Multicook") == company
+
+    def test_link_is_idempotent_and_survives_duplicate_members(self, db):
+        from alibi.services.identity import link_vendor_label
+
+        company = self._company(db)
+        link_vendor_label(db, company, "Multicook")
+        # A stray name-only identity holding the same members merges cleanly.
+        stray = store.create_identity(db, "vendor", "Multicook")
+        store.add_member(db, stray, "name", "Multicook")
+        assert link_vendor_label(db, company, "Multicook") == 1
+        sources = {
+            m["source"]
+            for m in store.get_identity(db, company)["members"]
+            if m["value"] in ("Multicook", "multicook")
+        }
+        assert sources == {"user"}
+
+    def test_registered_identity_with_the_label_is_not_merged(self, db):
+        from alibi.services.identity import link_vendor_label
+
+        company = self._company(db)
+        other = store.create_identity(db, "vendor", "Multicook Ltd")
+        store.add_member(db, other, "vendor_key", "10999999X")
+        store.add_member(db, other, "name", "Multicook")
+        assert link_vendor_label(db, company, "Multicook") == 0
+        assert store.get_identity(db, other) is not None

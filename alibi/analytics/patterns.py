@@ -75,7 +75,7 @@ def analyze_spending_patterns(
         SELECT f.id, f.fact_type, f.total_amount, f.event_date, f.vendor,
                GROUP_CONCAT(DISTINCT fi.category) as categories
         FROM facts f
-        LEFT JOIN fact_items fi ON f.id = fi.fact_id
+        LEFT JOIN reliable_fact_items fi ON f.id = fi.fact_id
         WHERE f.event_date >= ? AND f.event_date <= ?
         GROUP BY f.id
         ORDER BY f.event_date
@@ -279,7 +279,7 @@ def compare_periods(
             SELECT f.fact_type, f.total_amount, f.vendor,
                    GROUP_CONCAT(DISTINCT fi.category) as categories
             FROM facts f
-            LEFT JOIN fact_items fi ON f.id = fi.fact_id
+            LEFT JOIN reliable_fact_items fi ON f.id = fi.fact_id
             WHERE f.event_date >= ? AND f.event_date <= ?
             GROUP BY f.id
             """,

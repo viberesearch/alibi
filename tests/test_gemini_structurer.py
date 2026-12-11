@@ -1242,6 +1242,87 @@ class TestExtractFromImageGemini:
         assert result["total"] == 7.50
         assert result["_pipeline"] == "gemini_vision"
 
+    @patch("google.genai.Client")
+    def test_whitespace_run_reply_is_retried(self, mock_client_cls, tmp_jpeg):
+        """A reply looping on blank lines in one field is asked for once more."""
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        looped = MagicMock()
+        looped.parsed = ReceiptExtraction(
+            vendor="LIDL Cyprus", vendor_address="\n" * 3000
+        )
+        clean = MagicMock()
+        clean.parsed = ReceiptExtraction(vendor="LIDL Cyprus", total=2.08)
+        mock_client.models.generate_content.side_effect = [looped, clean]
+
+        from alibi.extraction.gemini_structurer import extract_from_image_gemini
+
+        result = extract_from_image_gemini(
+            str(tmp_jpeg), doc_type="receipt", api_key="test-key"
+        )
+
+        assert mock_client.models.generate_content.call_count == 2
+        assert result["total"] == 2.08
+
+    @patch("google.genai.Client")
+    def test_whitespace_run_twice_keeps_fuller_reply_cleaned(
+        self, mock_client_cls, tmp_jpeg
+    ):
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        first = MagicMock()
+        first.parsed = ReceiptExtraction(vendor="LIDL", vendor_address="\n" * 3000)
+        second = MagicMock()
+        second.parsed = ReceiptExtraction(
+            vendor="LIDL", total=2.08, vendor_phone=" " * 500
+        )
+        mock_client.models.generate_content.side_effect = [first, second]
+
+        from alibi.extraction.gemini_structurer import extract_from_image_gemini
+
+        result = extract_from_image_gemini(
+            str(tmp_jpeg), doc_type="receipt", api_key="test-key"
+        )
+
+        assert result["total"] == 2.08
+        assert "vendor_phone" not in result
+
+    @patch("google.genai.Client")
+    def test_failed_retry_keeps_first_reply(self, mock_client_cls, tmp_jpeg):
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        first = MagicMock()
+        first.parsed = ReceiptExtraction(
+            vendor="LIDL", total=2.08, vendor_address="\n" * 3000
+        )
+        mock_client.models.generate_content.side_effect = [
+            first,
+            RuntimeError("503"),
+        ]
+
+        from alibi.extraction.gemini_structurer import extract_from_image_gemini
+
+        result = extract_from_image_gemini(
+            str(tmp_jpeg), doc_type="receipt", api_key="test-key"
+        )
+        assert result["total"] == 2.08
+        assert "vendor_address" not in result
+
+    @patch("google.genai.Client")
+    def test_clean_reply_is_not_retried(self, mock_client_cls, tmp_jpeg):
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        ok = MagicMock()
+        ok.parsed = ReceiptExtraction(
+            vendor="Shop", vendor_address="Main St 1\nLimassol", total=1.0
+        )
+        mock_client.models.generate_content.return_value = ok
+
+        from alibi.extraction.gemini_structurer import extract_from_image_gemini
+
+        extract_from_image_gemini(str(tmp_jpeg), doc_type="receipt", api_key="k")
+        assert mock_client.models.generate_content.call_count == 1
+
     def test_missing_api_key_raises_error(self, tmp_jpeg):
         """No API key configured → GeminiExtractionError."""
         from alibi.extraction.gemini_structurer import (

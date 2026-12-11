@@ -210,6 +210,196 @@ def delete_annotation(db: DatabaseManager, annotation_id: str) -> bool:
         return cursor.rowcount > 0
 
 
+# A fact carries one annotation of these types, whatever its key or value: a
+# purchase happened in one place (``set_fact_location`` updates the one row).
+SINGLE_VALUED_TYPES = frozenset({"location"})
+
+
+def _canonical_metadata(metadata: Any) -> str:
+    """Metadata as a comparable string ("" for none, a JSON string or a dict)."""
+    if isinstance(metadata, str):
+        text = metadata
+        try:
+            metadata = json.loads(text)
+        except ValueError:
+            return text.strip()
+    if not metadata:
+        return ""
+    return json.dumps(metadata, sort_keys=True, default=str)
+
+
+def dedupe_key(ann: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    """What makes two annotations the same fact about one target: type, key,
+    value and metadata (split ratios differ, so such rows are two)."""
+    return (
+        str(ann.get("target_type") or ""),
+        str(ann.get("annotation_type") or ""),
+        str(ann.get("key") or ""),
+        str(ann.get("value") or ""),
+        _canonical_metadata(ann.get("metadata")),
+    )
+
+
+def _stamp(ann: dict[str, Any]) -> str:
+    """When the annotation was last written (ISO text, sorts as time)."""
+    return str(ann.get("updated_at") or ann.get("created_at") or "")
+
+
+def _plan_attach(
+    existing: list[dict[str, Any]], ann: dict[str, Any], replay: bool = False
+) -> tuple[str, str | None]:
+    """What attaching ``ann`` to a target holding ``existing`` rows does.
+
+    ``("skip", None)`` when the target has the same annotation, or a newer one
+    of a single-valued type; ``("upgrade", id)`` when it has the same
+    annotation but ``ann`` is the owner's (``source='user'``) and the row is
+    not, so the owner's provenance is kept; ``("replace", id)`` when it
+    replaces an older single-valued row; else ``("insert", None)``.
+
+    ``replay`` marks annotations saved before a re-ingest: they are the
+    owner's state, so they replace a single-valued row the re-ingest just
+    wrote itself (the folder pin) whatever its stamp; among rows the replay
+    attached, the newest stays.
+    """
+    key = dedupe_key(ann)
+    for row in existing:
+        if dedupe_key(row) == key:
+            if ann.get("source") == "user" and row.get("source") != "user":
+                return "upgrade", str(row["id"])
+            return "skip", None
+    if (
+        ann.get("target_type") == "fact"
+        and ann.get("annotation_type") in SINGLE_VALUED_TYPES
+    ):
+        for row in existing:
+            if row.get("annotation_type") == ann["annotation_type"]:
+                if (replay and not row.get("_replayed")) or _stamp(ann) > _stamp(row):
+                    return "replace", str(row["id"])
+                return "skip", None
+    return "insert", None
+
+
+def _rows_on(
+    db: DatabaseManager, target_type: str, target_id: str
+) -> list[dict[str, Any]]:
+    """The annotations a target carries, metadata decoded."""
+    return get_annotations(db, target_type=target_type, target_id=target_id)
+
+
+def move_fact_annotations(
+    db: DatabaseManager, old_fact_id: str, new_fact_id: str
+) -> int:
+    """Re-point a deleted fact's annotations to its successor without doubling.
+
+    A row the successor already carries is dropped, not copied; of two
+    single-valued rows (a location pin) the newest by write time stays and the
+    other is logged. Joined facts that both carry the same pin end with one.
+    Returns the number of rows now on the successor that came from the old fact.
+    """
+    if old_fact_id == new_fact_id:
+        return 0
+    old_rows = sorted(
+        _rows_on(db, "fact", old_fact_id), key=lambda r: (_stamp(r), r["id"])
+    )
+    existing = _rows_on(db, "fact", new_fact_id)
+    moved = 0
+    with db.transaction() as cursor:
+        for row in old_rows:
+            action, replaced_id = _plan_attach(existing, row)
+            if action == "upgrade":
+                cursor.execute(
+                    "UPDATE annotations SET source = 'user' WHERE id = ?",
+                    (replaced_id,),
+                )
+                existing = [
+                    {**r, "source": "user"} if r["id"] == replaced_id else r
+                    for r in existing
+                ]
+                action = "skip"
+            if action == "skip":
+                cursor.execute("DELETE FROM annotations WHERE id = ?", (row["id"],))
+                if row["annotation_type"] in SINGLE_VALUED_TYPES:
+                    logger.info(
+                        "Dropped %s annotation %s: the successor fact has a newer one",
+                        row["annotation_type"],
+                        str(row["id"])[:8],
+                    )
+                continue
+            if action == "replace":
+                cursor.execute("DELETE FROM annotations WHERE id = ?", (replaced_id,))
+                existing = [r for r in existing if r["id"] != replaced_id]
+                logger.info(
+                    "Replaced %s annotation %s with the newer %s from the joined fact",
+                    row["annotation_type"],
+                    str(replaced_id)[:8],
+                    str(row["id"])[:8],
+                )
+            cursor.execute(
+                "UPDATE annotations SET target_id = ? WHERE id = ?",
+                (new_fact_id, row["id"]),
+            )
+            existing.append({**row, "target_id": new_fact_id})
+            moved += 1
+    return moved
+
+
+def find_duplicate_annotations(db: DatabaseManager) -> list[dict[str, Any]]:
+    """Targets carrying the same annotation twice (audit; read-only).
+
+    One dict per group: the dedupe fields, the target and how many rows.
+    A healthy database returns an empty list.
+    """
+    rows = db.fetchall(
+        "SELECT target_type, target_id, annotation_type, key, value, "
+        "COALESCE(metadata, '') AS metadata, COUNT(*) AS rows "
+        "FROM annotations GROUP BY target_type, target_id, annotation_type, "
+        "key, value, COALESCE(metadata, '') HAVING COUNT(*) > 1"
+    )
+    return [dict(r) for r in rows]
+
+
+def facts_for_annotations(
+    saved: list[dict[str, Any]], facts: list[dict[str, Any]]
+) -> dict[str, list[dict[str, Any]]]:
+    """Which saved annotations belong on which of a document's facts.
+
+    ``collect_annotations_for_cleanup`` stamps each annotation with the cloud,
+    total and date of the fact it came from. A document whose bundles sit in
+    several clouds gets several facts; each takes only its own annotations:
+    the fact of the same cloud, else (the cloud was rebuilt) the one with the
+    same total and date, else (nothing tells them apart) every fact, as
+    before. Returns ``fact_id -> annotations``.
+    """
+    out: dict[str, list[dict[str, Any]]] = {str(f["id"]): [] for f in facts}
+
+    def sig(amount: Any, day: Any) -> tuple[str, str]:
+        try:
+            text = f"{float(amount):.2f}"
+        except TypeError, ValueError:
+            text = ""
+        return text, str(day or "")
+
+    for ann in saved:
+        owners = [f for f in facts if f["cloud_id"] == ann.get("_source_cloud_id")]
+        if not owners and ann.get("_source_cloud_id") is not None:
+            wanted = sig(ann.get("_source_amount"), ann.get("_source_date"))
+            owners = [
+                f for f in facts if sig(f["total_amount"], f["event_date"]) == wanted
+            ]
+        for f in owners or facts:
+            out[str(f["id"])].append(ann)
+    return out
+
+
+def _stamp_source(ann: dict[str, Any], fact_row: Any) -> None:
+    """Note on a saved annotation which fact it came from (see
+    ``facts_for_annotations``)."""
+    if fact_row is not None:
+        ann["_source_cloud_id"] = fact_row["cloud_id"]
+        ann["_source_amount"] = fact_row["total_amount"]
+        ann["_source_date"] = fact_row["event_date"]
+
+
 def collect_annotations_for_cleanup(
     db: DatabaseManager,
     fact_ids: list[str],
@@ -230,10 +420,15 @@ def collect_annotations_for_cleanup(
             "SELECT * FROM annotations WHERE target_type = 'fact' AND target_id = ?",
             (fid,),
         )
+        source = db.fetchone(
+            "SELECT cloud_id, total_amount, event_date FROM facts WHERE id = ?",
+            (fid,),
+        )
         for row in rows:
             d = dict(row)
             if d.get("metadata") and isinstance(d["metadata"], str):
                 d["metadata"] = json.loads(d["metadata"])
+            _stamp_source(d, source)
             saved.append(d)
 
     for iid in fact_item_ids:
@@ -242,10 +437,16 @@ def collect_annotations_for_cleanup(
             "WHERE target_type = 'fact_item' AND target_id = ?",
             (iid,),
         )
+        source = db.fetchone(
+            "SELECT f.cloud_id, f.total_amount, f.event_date FROM fact_items fi "
+            "JOIN facts f ON f.id = fi.fact_id WHERE fi.id = ?",
+            (iid,),
+        )
         for row in rows:
             d = dict(row)
             if d.get("metadata") and isinstance(d["metadata"], str):
                 d["metadata"] = json.loads(d["metadata"])
+            _stamp_source(d, source)
             saved.append(d)
 
     if saved:
@@ -288,6 +489,9 @@ def migrate_annotations_to_fact(
 
     migrated = 0
     now = datetime.now().isoformat()
+    # What each target carries (loaded once, kept current as rows are added),
+    # so a saved annotation is attached only once and a pin never twice.
+    carried: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     with db.transaction() as cursor:
         for ann in saved:
@@ -322,12 +526,33 @@ def migrate_annotations_to_fact(
                 )
                 continue
 
+            slot = (target_type, new_target_id)
+            if slot not in carried:
+                carried[slot] = _rows_on(db, target_type, new_target_id)
+            action, replaced_id = _plan_attach(carried[slot], ann, replay=True)
+            if action == "upgrade":
+                cursor.execute(
+                    "UPDATE annotations SET source = 'user' WHERE id = ?",
+                    (replaced_id,),
+                )
+                carried[slot] = [
+                    {**r, "source": "user"} if r["id"] == replaced_id else r
+                    for r in carried[slot]
+                ]
+                continue
+            if action == "skip":
+                continue
+            if action == "replace":
+                cursor.execute("DELETE FROM annotations WHERE id = ?", (replaced_id,))
+                carried[slot] = [r for r in carried[slot] if r["id"] != replaced_id]
+
             meta_json = json.dumps(ann["metadata"]) if ann.get("metadata") else None
+            created = ann.get("created_at") or now
             cursor.execute(
                 "INSERT INTO annotations "
                 "(id, annotation_type, target_type, target_id, key, value, "
-                "metadata, source, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "metadata, source, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     new_id,
                     ann["annotation_type"],
@@ -337,8 +562,12 @@ def migrate_annotations_to_fact(
                     ann["value"],
                     meta_json,
                     ann.get("source", "migrated"),
-                    now,
+                    created,
+                    ann.get("updated_at"),
                 ),
+            )
+            carried[slot].append(
+                {**ann, "id": new_id, "target_id": new_target_id, "_replayed": True}
             )
             migrated += 1
 

@@ -17,11 +17,17 @@ Multilingual support: EN, DE, EL, RU markers for totals, tax, discounts.
 import logging
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any
 
 from alibi.normalizers.dates import parse_date as _parse_date
+from alibi.normalizers.jurisdiction import is_us_text
+from alibi.extraction.fiscal_receipt import apply_fiscal_receipt
 from alibi.extraction.templates import ParserHints
+from alibi.extraction.us_receipt import apply_us_receipt
+from alibi.normalizers.tax_ids import eu_vat_valid
 
 logger = logging.getLogger(__name__)
 
@@ -165,15 +171,46 @@ _GENERIC_DOC_TITLES = {
     "kassenbeleg",
     "απόδειξη λιανικής",
     "απόδειξη λιανικής πώλησης",
+    # RU/KZ headings and card-slip headers printed above the merchant name
+    "онлайн-касса",
+    "онлайн касса",
+    "гостевой счет",
+    "гостевой счёт",
+    "продажа №",
+    "код ответа",
+    "оплата одобрено",
+    "кассовый чек приход",
+    "чек возврата",
 }
 _GENERIC_DOC_TITLE_EXACT = {
     "чек",
+    "счет",
+    "счёт",
+    "пречек",
+    "предчек",
+    "оплата",
+    "приход",
+    # Cash-register (POS) brands printed as the first line on RU receipts
+    "атол",
+    "эвотор",
+    "evotor",
+    "штрих-м",
     "квитанция",
     "receipt",
     "invoice",
     "ticket",
     "απόδειξη",
 }
+
+
+# Greek till headings, compared without accents and case ("ΦΟΡΟΛΟΓΙΚΗ ΝΟΜΙΜΗ
+# ΑΠΟΔΕΙΞΗ" = "tax-legal receipt", printed above the shop name).
+_GENERIC_DOC_TITLES_FOLDED = (
+    "φορολογικη νομιμη αποδειξη",
+    "φορολογικη αποδειξη",
+    "νομιμη αποδειξη",
+    "αποδειξη λιανικης",
+)
 
 
 def _is_generic_doc_title(value: str) -> bool:
@@ -183,7 +220,10 @@ def _is_generic_doc_title(value: str) -> bool:
         return False
     if low in _GENERIC_DOC_TITLE_EXACT:
         return True
-    return any(t in low for t in _GENERIC_DOC_TITLES)
+    if any(t in low for t in _GENERIC_DOC_TITLES):
+        return True
+    folded = _strip_greek_accents(low)
+    return any(t in folded for t in _GENERIC_DOC_TITLES_FOLDED)
 
 
 def _is_decoration_line(value: str) -> bool:
@@ -195,6 +235,90 @@ def _is_decoration_line(value: str) -> bool:
     """
     stripped = value.strip()
     return bool(stripped) and re.match(r"^[\W_]+$", stripped) is not None
+
+
+# Banner rows: a name or label wrapped in asterisks ("* ΣΚΛΑΒΕΝΙΤΗΣ COLUMBIA *",
+# "** SEATIN **"). The stars are decoration. The inner text is a vendor
+# candidate only when it is a plausible shop name.
+_STAR_BANNER_RE = re.compile(r"^\s*\*+\s*([^*]*?\w[^*]*?)\s*\*+\s*$")
+
+# Words and phrases that make a banner a label (terminal copy marker, receipt
+# kind, payment mode) rather than a shop name. Matched on whole words after
+# lowering and stripping Greek accents.
+_NON_VENDOR_BANNER_RE = re.compile(
+    r"\b(?:seatin|copy|duplicate|reprint|original|customer|costumer|cardholder|"
+    r"merchant|receipt|invoice|test|void|refund|approved|declined|sale|"
+    r"split\s+payment|credit\s+card|debit\s+card|thank\s+you|welcome|"
+    r"αποδειξη|αποδειξις|αντιγραφο|"
+    r"копия|дубликат|чек|квитанция|спасибо)\b"
+)
+
+
+def _strip_greek_accents(value: str) -> str:
+    decomposed = unicodedata.normalize("NFD", value)
+    return "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
+
+
+def _mixes_scripts(value: str) -> bool:
+    """True when one word mixes Latin, Greek and Cyrillic letters (OCR garble)."""
+    for word in value.split():
+        scripts = set()
+        for ch in word:
+            if not ch.isalpha():
+                continue
+            name = unicodedata.name(ch, "")
+            for script in ("LATIN", "GREEK", "CYRILLIC"):
+                if name.startswith(script):
+                    scripts.add(script)
+        if len(scripts) > 1:
+            return True
+    return False
+
+
+def _unwrap_star_banner(line: str) -> str | None:
+    """Return the shop name inside a star banner, "" for a non-vendor banner.
+
+    Returns None when ``line`` is not a banner at all.
+    """
+    m = _STAR_BANNER_RE.match(line)
+    if not m:
+        return None
+    inner = m.group(1).strip()
+    folded = _strip_greek_accents(inner.lower())
+    if _NON_VENDOR_BANNER_RE.search(folded) or _mixes_scripts(inner):
+        return ""
+    return inner
+
+
+# A card-terminal slip for a declined/failed payment: a short standalone line
+# saying so. Not spend -- the approved retry is usually photographed too.
+_DECLINED_LINE_RE = re.compile(
+    r"^\W*(?:transaction\s+|операция\s+|συναλλαγη\s+|συναλλαγή\s+)?"
+    r"(?:declined|rejected|not\s+approved|not\s+authori[sz]ed|"
+    r"отклонена|отклонено|отказ|не\s+одобрено|"
+    r"απορριφθηκε|απορρίφθηκε|abgelehnt)\W*$",
+    re.IGNORECASE,
+)
+
+
+def mark_declined_transaction(data: dict[str, Any]) -> bool:
+    """Set ``transaction_status: declined`` on an item-less declined slip.
+
+    Returns True when the document was marked. Receipts with line items are
+    never marked (a fiscal receipt documents a completed sale).
+    """
+    if data.get("line_items"):
+        return False
+    raw = str(data.get("raw_text") or "")
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if 0 < len(stripped) <= 40 and _DECLINED_LINE_RE.match(stripped):
+            data["transaction_status"] = "declined"
+            return True
+    return False
+
+
+_SPACED_LETTERS_RE = re.compile(r"^(?:\w ){2,}\w$")
 
 
 def _swap_generic_title_vendor(data: dict[str, Any]) -> None:
@@ -210,6 +334,10 @@ def _swap_generic_title_vendor(data: dict[str, Any]) -> None:
     vendor = (data.get("vendor") or "").strip()
     if not vendor:
         return
+    # Letter-spaced shop names ("М А Г Н И Т") -> "МАГНИТ".
+    if _SPACED_LETTERS_RE.match(vendor):
+        vendor = vendor.replace(" ", "")
+        data["vendor"] = vendor
     if not (_is_generic_doc_title(vendor) or _is_decoration_line(vendor)):
         return
     legal = (data.get("vendor_legal_name") or "").strip()
@@ -287,16 +415,39 @@ _MONTH_NAMES = {
     "dec": "12",
 }
 
+# AM/PM markers after a time: "PM", "p.m.", Greek "μ.μ." (PM) / "π.μ." (AM),
+# and the OCR look-alikes of "μ.μ." ("ú.Ú.", "u.u.", "µ.µ."). A marker stays on
+# the time's line and is not the start of a longer word ("Amount", "ΜΜΕ").
+_MERIDIEM = (
+    r"(?:(?:[AaPp]\.?[ \t]?[Mm]\.?"
+    r"|[μµΜ]\.?[ \t]?[μµΜ]\.?"
+    r"|[πΠ]\.?[ \t]?[μµΜ]\.?"
+    r"|[uúùµUÚÙ]\.[ \t]?[uúùµUÚÙ]\.)(?![^\W\d_]))"
+)
+
+# A clock time right after a date: "H:MM", "H:MM:SS", or the mixed-separator
+# "H.MM:SS" that some Cypriot card slips print ("13/11/2026 11.59:48").
+_CLOCK_AFTER_DATE = r"\d{1,2}(?::\d{2}(?::\d{2})?|\.\d{2}:\d{2})"
+
 # Date patterns
 _DATE_PATTERNS = [
     # DD/MM/YYYY HH:MM:SS or DD/MM/YYYY HH:MM (optional AM/PM)
     (
         r"(\d{1,2})[/.](\d{1,2})[/.](\d{4})\s+"
-        r"(\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AaPp][Mm])?)",
+        r"(" + _CLOCK_AFTER_DATE + r"(?:[ \t]*" + _MERIDIEM + r")?)",
         "dmy_time",
     ),
     # DD/MM/YYYY or DD.MM.YYYY
     (r"(\d{1,2})[/.](\d{1,2})[/.](\d{4})", "dmy"),
+    # DD.MM.YY HH:MM -- two-digit year, standard on Russian/Kazakh fiscal
+    # receipts ("ПРИХОД 10.07.26 17:30"). Digit/dot guards keep it from
+    # matching inside DD.MM.YYYY or amounts.
+    (
+        r"(?<![\d.])(\d{1,2})[/.](\d{1,2})[/.](\d{2})(?![\d.])\s+"
+        r"(" + _CLOCK_AFTER_DATE + r"(?:[ \t]*" + _MERIDIEM + r")?)",
+        "dmy2_time",
+    ),
+    (r"(?<![\d.])(\d{1,2})[/.](\d{1,2})[/.](\d{2})(?![\d.])", "dmy2"),
     # YYYY-MM-DD
     (r"(\d{4})-(\d{2})-(\d{2})", "ymd"),
     # Mon DD, YYYY or Month DD, YYYY (e.g. "Feb 12, 2026")
@@ -311,11 +462,85 @@ _DATE_PATTERNS = [
         r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{4})",
         "dmy_en",
     ),
+    # DD-Mon-YY or DD-Mon-YYYY (e.g. "13-Nov-26", a Cyprus vet receipt). The
+    # day comes first: "13-Nov-26" is 13 November 2026, never 2013-11-26.
+    (
+        r"(?<![\d-])(\d{1,2})-"
+        r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{4}|\d{2})(?![\d-])",
+        "dmy_en_dash",
+    ),
 ]
 
 # Time pattern (standalone, when not captured with date).
-# Matches HH:MM or HH:MM:SS with optional AM/PM suffix.
-_TIME_PATTERN = re.compile(r"\b(\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AaPp][Mm])?)\b")
+# Matches HH:MM or HH:MM:SS with an optional AM/PM marker. The hour and minute
+# are range-checked, and the match may not start inside a longer clock or
+# decimal ("11.59:48" must not give "59:48"; "T13:27:04" keeps its hour).
+_TIME_PATTERN = re.compile(
+    r"(?:(?<![\w.])|(?<=T))(?<!\d:)"
+    r"((?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?!\d)(?:[ \t]*" + _MERIDIEM + r")?)"
+)
+
+
+def _meridiem_is_pm(marker: str) -> bool | None:
+    """True for a PM marker, False for AM, None when there is none."""
+    m = marker.strip().lower()
+    if not m:
+        return None
+    if m[0] in "aπ":
+        return False
+    return True  # p.m., μ.μ. and its OCR look-alikes
+
+
+def apply_printed_meridiem(extracted: dict[str, Any], ocr_text: str) -> None:
+    """Make ``extracted["time"]`` 24-hour when the text prints it with AM/PM.
+
+    A Greek till prints "TIME:: 01:34 μ.μ." (1:34 PM); OCR and the cloud model
+    keep 01:34, which then conflicts with the card slip's 14:01.
+    """
+    t = str(extracted.get("time") or "")
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})(:\d{2})?", t)
+    if not m or not ocr_text:
+        return
+    hour = int(m.group(1))
+    printed = re.search(
+        rf"(?<![\d:])0?{hour}:{m.group(2)}(?::\d{{2}})?(?!\d)[ \t]*({_MERIDIEM})",
+        ocr_text,
+    )
+    if not printed:
+        return
+    pm = _meridiem_is_pm(printed.group(1))
+    if pm and hour < 12:
+        hour += 12
+    elif pm is False and hour == 12:
+        hour = 0
+    else:
+        return
+    extracted["time"] = f"{hour:02d}:{m.group(2)}{m.group(3) or ''}"
+
+
+def finalize_time(extracted: dict[str, Any], ocr_text: str | None) -> None:
+    """Make ``extracted["time"]`` a valid 24-hour time after every extraction path.
+
+    One hook for all paths (single image, multi-page, PDF, fallbacks, Gemini):
+    applies the printed AM/PM marker, zero-pads, and rejects an impossible
+    time ("26:44" from "14:44 PM"). An impossible time is replaced by the
+    guarded parser time of ``ocr_text`` when there is one, otherwise dropped.
+    Without OCR text (Gemini-only results) the model's hour stays as it is.
+    """
+    if not isinstance(extracted, dict) or not extracted.get("time"):
+        return
+    if ocr_text:
+        apply_printed_meridiem(extracted, ocr_text)
+    valid = normalize_time_value(extracted["time"])
+    if valid is None and ocr_text:
+        probe: dict[str, Any] = {}
+        _extract_date_time(ocr_text, probe, [])
+        valid = probe.get("time")
+    if valid:
+        extracted["time"] = valid
+    else:
+        extracted.pop("time", None)
+
 
 # Payment patterns
 _CARD_TYPE_PATTERN = re.compile(
@@ -334,9 +559,58 @@ _AUTH_CODE_PATTERN = re.compile(
 )
 _TERMINAL_ID_PATTERN = re.compile(r"TERMINAL\s*(?:ID)?:?\s*([\w\-]+)", re.IGNORECASE)
 _MERCHANT_ID_PATTERN = re.compile(
-    r"(?:MERCHANT\s*(?:ID|NO\.?|NUMBER)?|MID)\s*:?\s*([\w\-]+)",
+    r"(?:\bMERCHANT\s*(?:ID|NO\.?|NUMBER)?|\bMID)\s*:?\s*([\w\-]+)",
     re.IGNORECASE,
 )
+# Labels that tag a masked number as a terminal/merchant id, not the card.
+_ID_LABEL = re.compile(
+    r"\b(?:TID|MID|TERMINAL|MERCHANT|POS|ТЕРМИНАЛ|ТЕРМ)\b", re.IGNORECASE
+)
+_CARD_LABEL = re.compile(
+    r"\b(?:PAN|CARD|VISA|MASTER\s*CARD|MAESTRO|AMEX|MIR|КАРТА|МИР|ΚΑΡΤΑ)\b",
+    re.IGNORECASE,
+)
+
+
+def _find_card_last4(raw_text: str) -> str | None:
+    """The last four digits of the card, not of a terminal or merchant id.
+
+    Slips print "Terminal ID: *****6247" above "PAN: ****5679". A masked
+    number is skipped when the nearest label before it is a terminal/merchant
+    label; numbers under a card label win over unlabelled ones.
+    """
+    for pat in _CARD_LAST4_PATTERNS:  # pattern priority, as before
+        neutral: str | None = None
+        for m in pat.finditer(raw_text):
+            # The label is on the line where the match starts; the digits may
+            # follow on the next line ("PAN:************" then "5985").
+            prefix = raw_text[raw_text.rfind("\n", 0, m.start()) + 1 : m.start(1)]
+            labels = [(x.start(), "id") for x in _ID_LABEL.finditer(prefix)] + [
+                (x.start(), "card") for x in _CARD_LABEL.finditer(prefix)
+            ]
+            kind = max(labels)[1] if labels else None
+            if kind == "id":
+                continue
+            if kind == "card":
+                return m.group(1)
+            if neutral is None:
+                neutral = m.group(1)
+        if neutral:
+            return neutral
+    return None
+
+
+def _first_id_value(pattern: re.Pattern[str], raw_text: str) -> str | None:
+    """First captured id that looks like one: four or more characters with a digit.
+
+    Rejects the word after the label ("TERMINAL ID" -> "ID", "MERCHANT COPY").
+    """
+    for m in pattern.finditer(raw_text):
+        value = m.group(1)
+        if len(value) >= 4 and any(c.isdigit() for c in value):
+            return value
+    return None
+
 
 # Cash change tracking
 _CHANGE_DUE_PATTERN = re.compile(
@@ -360,24 +634,50 @@ _CURRENCY_PATTERNS = [
 # Combined VAT + TIC on one line:
 # - "VAT no. 10057000Y - TIC no. 12057000A" (dash-separated)
 # - "VAT 10336127M TIC 123361270" (space-separated)
+# - "VAT:10009897G TIC:12009897I" (colon after each label)
 _VAT_TIC_COMBINED = re.compile(
-    r"VAT\s*(?:NO\.?|REG\.?|NUMBER)?\s*\.?\s*([\w]+)"
+    r"VAT\s*(?:REGISTRATION(?:\s*(?:NO\.?|NUMBER))?|REG(?:\.|(?![A-Z]))|NO\.?|NUMBER)?"
+    r"\s*\.?\s*:?\s*([\w]+)"
     r"\s+[-–—]?\s*"
-    r"TIC\s*(?:NO\.?|NUMBER)?\s*\.?\s*([\w]+)",
+    r"TIC\s*(?:NO\.?|NUMBER)?\s*\.?\s*:?\s*([\w]+)",
     re.IGNORECASE,
+)
+
+# The label after "VAT": "No.", "Reg", "Number", "N.", "Registration No" ...
+# "Reg" must end there: inside "Registration" it left "istration" to capture
+# (a value may follow with no space: "VAT REG10370773Q").
+_VAT_LABEL = (
+    r"(?:REGISTRATION(?:\s*(?:NO\.?|NUMBER))?"
+    r"|REG(?:\.|(?![A-Z]))(?:\s*(?:NO\.?|NUMBER))?|NO\.?|NUMBER|N\.?)"
 )
 
 # VAT registration patterns (primary identifier on purchase documents)
 _VAT_PATTERNS = [
+    # "VAT: 10154482 N", "ΑΦΜ 10154482 Ν": no label word, the check letter after
+    # a space (the next pattern would keep the digits and drop the letter)
+    re.compile(
+        r"(?<![\w.])(?:VAT|ΑΦΜ)\s*:?\s*(\d{8}\s(?-i:[A-ZΑ-Ω]))(?![\w/])",
+        re.IGNORECASE,
+    ),
     # "VAT NO:", "VAT REG:", "VAT NUMBER", "VAT N.:" (abbreviated)
     # NB: NUMBER must precede N\.? — otherwise N\.? matches just "n" from "number"
     # and the capture group grabs "umber" (e.g. "VAT number : CY10370773Q" → "umber")
-    re.compile(r"VAT\s*(?:NO\.?|REG\.?|NUMBER|N\.?)\s*:?\s*([\w-]{5,})", re.IGNORECASE),
+    # "VAT REG : 10420020 R": eight digits and the check letter after a space
+    re.compile(
+        r"VAT\s*" + _VAT_LABEL + r"\s*:?\s*(\d{8}\s(?-i:[A-Z]))(?![\w/])",
+        re.IGNORECASE,
+    ),
+    re.compile(r"VAT\s*" + _VAT_LABEL + r"\s*:?\s*([\w-]{5,})", re.IGNORECASE),
     # With country prefix: "VAT REG: CY - 99000110 H" → capture everything after label
     re.compile(
-        r"VAT\s*(?:NO\.?|REG\.?|NUMBER|N\.?)\s*:?\s*"
+        r"VAT\s*" + _VAT_LABEL + r"\s*:?\s*"
         r"(?:[A-Z]{2}\s*[-–—]?\s*)?"  # optional country prefix (CY -)
         r"(\d[\d\s]{4,}\w)",  # digit-start, allow internal spaces, end with alnum
+        re.IGNORECASE,
+    ),
+    # CY: "V.A.T. No.: 10154482 N" -- eight digits, the check letter after a space
+    re.compile(
+        r"V\.?\s*A\.?\s*T\.?\s*N[Oo]\.?\s*:?\s*(\d{8}\s(?-i:[A-Z]))(?![\w/])",
         re.IGNORECASE,
     ),
     # CY: "V.A.T. No.:" or "V. A. T. No. :" (spaced/dotted format)
@@ -385,10 +685,16 @@ _VAT_PATTERNS = [
     re.compile(r"REG\.?\s*(?:NO\.?|NUMBER)\s*:?\s*([\w-]{5,})", re.IGNORECASE),
     # DE: USt-IdNr. (VAT ID)
     re.compile(r"USt[\-.]?(?:Id)?(?:Nr\.?)\s*:?\s*([\w/-]{5,})", re.IGNORECASE),
-    # EL: ΑΦΜ (Greek VAT/TIN — serves as VAT on purchase documents)
-    re.compile(r"ΑΦΜ\s*:?\s*([\w-]{5,})"),
+    # EL: ΑΦΜ (Greek VAT/TIN — serves as VAT on purchase documents). OCR prints
+    # the label with Latin or Cyrillic look-alikes ("AΦΜ", "АФМ") or as "AFM".
+    re.compile(
+        r"(?<!\w)(?:[\u0391A\u0410]\.?\s?[\u03a6\u0424]\.?\s?[\u039cM\u041c]|AFM)"
+        r"\.?\s*:?\s*([\w-]{5,})"
+    ),
     # CY/generic: "VAT 10336127M" (bare VAT + number, no qualifier)
     re.compile(r"^VAT\s+(\w{5,})", re.IGNORECASE),
+    # "VAT: CY10433540H" -- a number after the colon ("VAT: Included" is not)
+    re.compile(r"^VAT\s*:\s*([A-Z]{0,2}\d\w{4,})\b(?![.,]\d)", re.IGNORECASE),
     # CY bare: card terminal slips (JCC, viva.com) print VAT as a standalone line
     # with no label — exactly 8 digits followed by 1 uppercase letter.
     # e.g. "99000110H" or "10057000Y" or "10154482 N" (OCR space).
@@ -396,8 +702,46 @@ _VAT_PATTERNS = [
     re.compile(r"^(\d{8}\s*[A-Z])$"),
 ]
 
+# The same bare line with a stray separator glyph after the number ("10226732M /"
+# on a printed form). Only accepted when the Cypriot check letter is right, so a
+# misread digit or a barcode fragment does not become a VAT number.
+_BARE_CY_VAT_WITH_JUNK = re.compile(r"^(\d{8}\s*[A-Z])\s*[/|\\.,;:-]+\s*$")
+
+# TIC under its OCR/print variants ("T.L.C. No.: 12154482 P", "FIT C NO 12154482P"),
+# accepted only as eight digits and a check letter.
+_TIC_VARIANT = re.compile(
+    r"\b(?:T\.?\s*[LIT]\.?\s*C|FIT\s*C)\.?\s*(?:N[Oo]\.?)?\s*:?\s*"
+    r"(\d{8}\s?(?-i:[A-Z]))(?![\w/])",
+    re.IGNORECASE,
+)
+
 # Tax ID patterns (income tax / general tax identification)
+# US employer identification number (EIN): "EIN: 12-3456789", "Fed ID 12-3456789",
+# "Federal Tax ID 123456789". Kept as the vendor's tax id (evidence), never as a
+# VAT number; stored as printed with the dash ("12-3456789").
+_EIN_PATTERNS = [
+    re.compile(
+        r"\b(?:EIN|FEIN)\b\s*(?:No\.?|Number|#)?\s*[:#]?\s*(\d{2}-?\d{7})\b", re.I
+    ),
+    re.compile(
+        r"\bFed(?:eral)?\.?\s*(?:Tax\s*)?(?:ID|I\.D\.)\s*(?:No\.?|Number|#)?\s*[:#]?"
+        r"\s*(\d{2}-?\d{7})\b",
+        re.I,
+    ),
+    re.compile(
+        r"\bEmployer\s+(?:ID|Identification)\s*(?:No\.?|Number|#)?\s*[:#]?"
+        r"\s*(\d{2}-?\d{7})\b",
+        re.I,
+    ),
+]
+
 _TAX_ID_PATTERNS = [
+    # "Tax ID HE 452255": a registry prefix of one to three capitals, a space
+    # and the digits (Cypriot company number). Kept as printed, one space.
+    re.compile(
+        r"Tax\s*ID\.?\s*(?:No\.?|Number)?\s*:?\s*((?-i:[A-Z]{1,3})\s?\d{5,9})\b",
+        re.IGNORECASE,
+    ),
     # CY: TIC (Tax Identification Code)
     re.compile(r"TIC\s*(?:NO\.?|NUMBER)?\s*:?\s*([\w-]{5,})", re.IGNORECASE),
     re.compile(r"T\.?I\.?C\.?\s*:?\s*([\w-]{5,})", re.IGNORECASE),
@@ -412,6 +756,30 @@ _TAX_ID_PATTERNS = [
     # RU: ИНН (taxpayer identification number)
     re.compile(r"ИНН\s*:?\s*(\d{10,12})"),
 ]
+
+
+# The ΑΦΜ label (Greek, Latin or Cyrillic look-alikes, or "AFM") at the start of a
+# matched span, and the Cypriot TIC shape: 12 + six digits + a check letter (the
+# twin of a 10xxxxxxL VAT). A Greek ΑΦΜ is nine digits and is the VAT; a number of
+# the TIC shape under that label is the Cypriot tax identification code.
+_AFM_SPAN = re.compile(
+    r"^(?:[\u0391A\u0410]\.?\s?[\u03a6\u0424]\.?\s?[\u039cM\u041c]|AFM)",
+    re.IGNORECASE,
+)
+_CY_TIC_SHAPE = re.compile(r"12\d{6}[A-Z]")
+
+
+def _plausible_vat(value: str) -> bool:
+    """Whether a captured VAT value can be a registration number.
+
+    Five or more digits, letters (any script: Greek AFM ends in Α) and digits only
+    (hyphens between groups allowed), 6-16 characters. Rejects a slash-separated fragment ("0M/1342M/1342" taken from
+    a form footer) and a word captured after a label.
+    """
+    v = value.strip()
+    return bool(re.fullmatch(r"[^\W_]+(?:-[^\W_]+)*", v)) and (
+        6 <= len(v) <= 16 and sum(c.isdigit() for c in v) >= 5
+    )
 
 
 def _clean_vat_value(raw: str) -> str:
@@ -482,6 +850,23 @@ _LEGAL_NAME_PATTERN = re.compile(
 _PHONE_PATTERN = re.compile(
     r"(?:TEL|ΤΗΛ|Тел)\.?\s*:?\s*([\d\s\-+()]{7,})", re.IGNORECASE
 )
+
+# A Cypriot phone printed alone on its line in the header ("Limassol\n96746414"):
+# eight digits starting 2 (landline) or 9 (mobile), optional +357.
+_BARE_CY_PHONE = re.compile(r"(?:\+?357[ -]?)?([29]\d{7})")
+_BARE_PHONE_MAX_LINE = 10  # an 8-digit line further down is a barcode or PLU
+# A line label that makes a following number an id, not a phone: a terminal,
+# registration, receipt or table label, or any line ending in a colon.
+_ID_LABEL_LINE = re.compile(
+    r"\b(?:(?:no|id|tid|mid|terminal|merchant|shift|ref|vat|reg|tic|tin|tax|"
+    r"receipt|invoice|order|table|bill|check|ticket|date|time|"
+    r"αφμ|τιμολόγιο|απόδειξη|παραγγελία|τραπέζι|ημερομηνία|ώρα)\b"
+    r"|φ\.?\s*π\.?\s*α\.?)"
+    r"[\s.:#/-]*(?:id|no|number|nr|reg)?\.?:?\s*$"
+    r"|:\s*$",
+    re.IGNORECASE,
+)
+_EMAIL_LINE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 # Total-section markers (case-insensitive, multilingual)
 _TOTAL_MARKERS = [
@@ -661,9 +1046,9 @@ _NQA_UNIT_QTY = re.compile(
 # Tax codes: T1, T2, TZ, A-E, or raw numbers (0, 5, 19, 05)
 _PRICE_PATTERN = re.compile(r"(\d+[.,]\d{2})\s*(T[0-9Z]|[A-EА-В]|\d{1,2})?\s*$")
 
-# Weighed item: Qty 1.341 @ 2.99 each
+# Weighed item: Qty 1.341 @ 2.99 each ("Qty:1,000 @ 3,70 each" on Greek tills)
 _WEIGHED_PATTERN = re.compile(
-    r"Qty\s+(\d+[.,]\d+)\s*[@#]\s*(\d+[.,]\d+)\s*each", re.IGNORECASE
+    r"Qty\s*:?\s*(\d+[.,]\d+)\s*[@#]\s*(\d+[.,]\d+)\s*each", re.IGNORECASE
 )
 
 # Broader weighed pattern: "1.535 kg @ 2.99" or "1.535kg @ 2.99" (no "Qty" prefix)
@@ -856,6 +1241,108 @@ def _parse_decimal(s: str) -> float | None:
         return None
 
 
+# ---------------------------------------------------------------------------
+# Grouped amounts: "1 500,00", "1.330,00", "1,234.56"
+# ---------------------------------------------------------------------------
+#
+# Every amount regex in this module reads digits with one decimal separator.
+# Receipts print thousands too, so the text is normalised once, before parsing:
+# a grouped amount becomes plain digits ("1 500,00" -> "1500,00").
+#  - dot groups with a decimal comma and comma groups with a decimal point are
+#    unambiguous ("1.330,00", "1,234.56");
+#  - space groups ("1 500,00") are read only on Cyrillic or RUB/KZT/UAH text
+#    (EN receipts print "Qty 2 350.00"), and only one group deep, so a phone
+#    number like "8 800 555,35" is not an amount.
+# A space group can also be a quantity followed by a price ("Молоко 3 250,00":
+# 3 pcs, 250.00). Such rows are returned as an alternative text; the receipt
+# parser keeps the reading whose items add up to the total.
+_SPACE_GROUP_AMOUNT = re.compile(
+    r"(?<![\d.,])(-?\d{1,3}(?:[ \u00a0\u202f]\d{3})+)([.,]\d{2})(?!\d)"
+)
+_DOT_GROUP_AMOUNT = re.compile(r"(?<![\d.,])(-?\d{1,3}(?:\.\d{3})+),(\d{2})(?!\d)")
+_COMMA_GROUP_AMOUNT = re.compile(r"(?<![\d.,])(-?\d{1,3}(?:,\d{3})+)\.(\d{2})(?!\d)")
+_SPACE_GROUP_SCRIPT = re.compile(r"[А-Яа-яЁё]|\b(?:RUB|KZT|UAH|BYN)\b|[₽₸₴]")
+
+
+def _group_amounts(raw_text: str) -> tuple[str, dict[int, str]]:
+    """Plain-digit text for grouped amounts, and the rows that may be "qty price".
+
+    Returns ``(text, as_printed)``: ``as_printed`` maps the index of a row
+    whose space group may be a quantity and a price ("Молоко 3 250,00",
+    "1 550,00" under a name) to that row with only its dot/comma groups
+    joined, the quantity reading.
+    """
+    spaced = bool(_SPACE_GROUP_SCRIPT.search(raw_text))
+    out: list[str] = []
+    as_printed: dict[int, str] = {}
+    for idx, line in enumerate(raw_text.split("\n")):
+        a = _DOT_GROUP_AMOUNT.sub(
+            lambda m: m.group(1).replace(".", "") + "," + m.group(2), line
+        )
+        a = _COMMA_GROUP_AMOUNT.sub(
+            lambda m: m.group(1).replace(",", "") + "." + m.group(2), a
+        )
+        if spaced:
+            pre = a
+            first_lens: list[int] = []
+
+            def _join(m: re.Match[str]) -> str:
+                head = re.split(r"[ \u00a0\u202f]", m.group(1))
+                if len(head) != 2:  # two groups or more: a phone number, an id
+                    return m.group(0)
+                first_lens.append(len(head[0].lstrip("-")))
+                return head[0] + head[1] + m.group(2)
+
+            a = _SPACE_GROUP_AMOUNT.sub(_join, a)
+            if (
+                first_lens
+                and first_lens[0] <= 2
+                and not _is_total_marker(line)
+                and not _is_non_item_line(line)
+            ):
+                as_printed[idx] = pre
+        out.append(a)
+    return "\n".join(out), as_printed
+
+
+def _resolve_grouped_receipt(
+    grouped: str,
+    as_printed: dict[int, str],
+    parse: Callable[[str], ParseResult],
+) -> ParseResult:
+    """Parse the grouped reading; switch rows to "qty price" when that fits the total.
+
+    A reading that makes the items add up to the printed total wins; with no
+    total, or no better fit, the grouped reading stays.
+    """
+    best = parse(grouped)
+    if not as_printed:
+        return best
+    best_cost = _reading_cost(best.data)
+    rows = sorted(as_printed)
+    if len(rows) > 6:
+        subsets = [rows]  # too many to try one by one: all rows or none
+    else:
+        subsets = [
+            [r for bit, r in enumerate(rows) if mask >> bit & 1]
+            for mask in range(1, 1 << len(rows))
+        ]
+    lines = grouped.split("\n")
+    for subset in subsets:
+        if best_cost[0] <= 0.005 and best_cost[1] == 0:
+            break
+        variant = list(lines)
+        for r in subset:
+            variant[r] = as_printed[r]
+        result = parse("\n".join(variant))
+        cost = _reading_cost(result.data)
+        if cost[0] < best_cost[0] - 0.005 or (
+            abs(cost[0] - best_cost[0]) <= 0.005 and cost[1] < best_cost[1]
+        ):
+            best, best_cost = result, cost
+    return best
+
+
 def _is_noise_line(line: str) -> bool:
     """Check if a line is header noise (not a vendor name candidate)."""
     low = line.strip().lower()
@@ -927,6 +1414,10 @@ def _is_address_pollution(line: str) -> bool:
     for term in _ADDRESS_POLLUTION:
         if term in low:
             return True
+    # A receipt / transaction id ("ID 0001100761909", "No: 12345678"): a short
+    # label and one long digit run.
+    if _ID_LINE.fullmatch(low):
+        return True
     # Registration lines (VAT, TIC) that weren't caught by regex
     if re.search(r"\bvat\b", low, re.IGNORECASE):
         return True
@@ -947,6 +1438,45 @@ _ADDRESS_KEYWORDS = re.compile(
     r"|sok|sokak|cad|caddesi|mah|mahallesi)\b\.?",
     re.IGNORECASE,
 )
+
+
+_ID_LINE = re.compile(
+    r"(?:id|no|nr|#|№|receipt|rcpt|slip|invoice|inv|ticket|trans(?:action)?|txn"
+    r"|ref|rrn|doc|чек|док|αρ)\.?\s*[#:№.]?\s*\d{8,}"
+)
+
+# Words that make text before a phone label a service line, not a town.
+_NOT_LOCALITY = re.compile(
+    r"\b(customer|service|care|info|support|call|fax|mob|mobile|order|orders"
+    r"|delivery|hotline|reservations?|whatsapp|email|e-mail|office|head|shop"
+    r"|store|branch|total|thank|thanks|hotel|market|bar|restaurant|cafe|kiosk"
+    r"|горячая|линия|бухгалтерия|офис|магазин|γραφεία|γραφειο|κατάστημα)\b",
+    re.IGNORECASE,
+)
+
+
+_DATE_LABEL = re.compile(r"(?:date|дата|ημερομηνία|ημερομηνια)\b", re.IGNORECASE)
+
+# "Profiti Elia 8z, 4046,": an address line that the next line continues.
+_ADDRESS_ENDS_OPEN = re.compile(r"(?:,|\b\d{4,5})\s*,?\s*$")
+
+
+def _locality_before_phone(prefix: str) -> str | None:
+    """A town printed before a phone label on one line, or None.
+
+    One to three words, starting with a letter, with no digits and no
+    service words ("Customer care Tel." is not a place).
+    """
+    if prefix and not prefix[-1].isspace() and prefix[-1] not in ",.;:-|":
+        return None  # the label is inside a word ("Hotel 2522...")
+    text = prefix.strip(" ,.;:-|")
+    if not text or any(ch.isdigit() for ch in text):
+        return None
+    if not text[0].isalpha() or len(text.split()) > 3:
+        return None
+    if _NOT_LOCALITY.search(text) or _is_address_pollution(text):
+        return None
+    return text
 
 
 def _looks_like_address(line: str) -> bool:
@@ -1150,6 +1680,74 @@ _CONTRACT_SIGNALS = [
 ]
 
 
+# Amount lines of a card slip ("AMOUNT EUR45.00", "TIP EUR4.50", Greek
+# "ΠΟΣΟ/AMT: 859,32 EUR", Sber "Сумма (Руб): 3530.00"): priced, but not item
+# lines. A currency tells them from an item or summary line ("Tip 0.50",
+# "Amount 45.02" on a fuel receipt): before the number, after it, or in a
+# parenthesis after the word.
+_SLIP_CUR = r"(?:EUR|€|RUB|руб\.?|₽|TL|TRY|₺)"
+_SLIP_WORDS = (
+    r"(?:amount|amt|tip|gratuity|ποσο|ποσον|ποσό|φιλοδώρημα|φιλοδωρημα"
+    r"|сумма|чаевые|tutar|bah[sş]i[sş])"
+)
+_SLIP_AMOUNT_HEAD = re.compile(
+    r"^\s*(?:(?:total|final|purchase|sale)\s+)?(?:[^\W\d_]+/)?"
+    + _SLIP_WORDS
+    + r"\s*(\([^)]*\))?\s*:?\s*(.*)$",
+    re.IGNORECASE,
+)
+_SLIP_AMOUNT_REST = re.compile(
+    r"(?:(" + _SLIP_CUR + r")\s*)?\d[\d.,\s]*\d(?:\s*(" + _SLIP_CUR + r"))?\s*$",
+    re.IGNORECASE,
+)
+# The same on a US document, where "$" and "USD" tell a slip line from an item.
+_SLIP_CUR_US = _SLIP_CUR[:-1] + r"|USD|\$)"
+_SLIP_AMOUNT_REST_US = re.compile(
+    r"(?:(" + _SLIP_CUR_US + r")\s*)?\d[\d.,\s]*\d(?:\s*(" + _SLIP_CUR_US + r"))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_slip_amount_line(line: str, us: bool = False) -> bool:
+    """A card slip's amount or tip line (not an item row)."""
+    head = _SLIP_AMOUNT_HEAD.match(line)
+    if not head:
+        return False
+    pattern = _SLIP_AMOUNT_REST_US if us else _SLIP_AMOUNT_REST
+    rest = pattern.match(head.group(2).strip())
+    if not rest:
+        return False
+    return bool(rest.group(1) or rest.group(2) or head.group(1))
+
+
+# Slip evidence beyond card brand / AUTH / TERMINAL: approval words, RRN, a
+# terminal printed as "Т: 20437252", the Russian MIR card.
+_SLIP_CARD_EXTRA = re.compile(r"\b(?:MIR|МИР)\b|Карта\s*:|ΚΑΡΤΑ\b", re.IGNORECASE)
+_SLIP_APPROVAL = re.compile(
+    r"ОДОБРЕНО|ΕΓΚΡΙΘΗΚΕ|\bAPPROVED\b|\bAPPROUV[EÉ]E?\b|ONAY\s*KODU|\bRRN\b|"
+    r"AUTH\s*CODE|\bAUTH\.?\s*#|"
+    r"Код\s+авторизации|BANKA\s+REFERANS",
+    re.IGNORECASE,
+)
+_SLIP_TERMINAL_EXTRA = re.compile(
+    r"(?<![\w])[TТ]\s*:\s*\d{6,}|Терминал|\bTID\b|\bPOS\s*(?:NO|:)", re.IGNORECASE
+)
+# A Russian fiscal receipt printed on the same strip as the terminal slip: the
+# strip is a receipt, whatever the slip words say. "ИНН" alone is also on a
+# slip, so it counts only next to priced rows.
+_FISCAL_RECEIPT_MARKER = re.compile(
+    r"КАССОВЫЙ\s+ЧЕК|(?<![\w])Ф[НД](?![\w])|(?<![\w])ФПД(?![\w])|(?<![\w])ПРИХОД(?![\w])",
+    re.IGNORECASE,
+)
+_FISCAL_TAX_ID = re.compile(r"(?<![\w])ИНН\b")
+# An item row: "2 x 3,50", "1 шт", "Qty", "pcs": a receipt with a card block, not
+# a card slip.
+_SLIP_ITEM_ROW = re.compile(
+    r"\d\s*[xх×*]\s*\d+[.,]\d{2}|\d\s*(?:шт|pcs|порц)\b|\bqty\b|\bкол-во\b",
+    re.IGNORECASE,
+)
+
+
 def classify_ocr_text(raw_text: str) -> str:
     """Classify document type from OCR text using heuristic signals.
 
@@ -1197,10 +1795,15 @@ def classify_ocr_text(raw_text: str) -> str:
 
     # Receipt signals: price patterns + total markers + no strong other signal
     lines = raw_text.split("\n")
+    # "AMOUNT $66.67" is a slip line wherever the slip was printed (a Quebec
+    # terminal prints no address that names the country).
+    us = True
     price_lines = sum(
         1
         for line in lines
-        if _PRICE_PATTERN.search(line.strip()) and not _is_total_marker(line)
+        if _PRICE_PATTERN.search(line.strip())
+        and not _is_total_marker(line)
+        and not _is_slip_amount_line(line, us)
     )
     has_total = any(_is_total_marker(line) for line in lines)
     if price_lines >= 2:
@@ -1216,6 +1819,26 @@ def classify_ocr_text(raw_text: str) -> str:
     has_auth = bool(_AUTH_CODE_PATTERN.search(raw_text))
     has_terminal = bool(_TERMINAL_ID_PATTERN.search(raw_text))
     card_signals = sum([has_card, has_auth, has_terminal])
+    one_item_with_total = has_total and price_lines == 1
+    fiscal_receipt = bool(_FISCAL_RECEIPT_MARKER.search(raw_text)) or (
+        price_lines >= 1 and bool(_FISCAL_TAX_ID.search(raw_text))
+    )
+    if (
+        not _SLIP_ITEM_ROW.search(raw_text)
+        and not one_item_with_total
+        and not fiscal_receipt
+    ):
+        # Without item rows, approval words, RRN and a printed terminal count
+        # too (Russian, Greek and Turkish slips do not say AUTH or TERMINAL).
+        # A single priced row next to a TOTAL line is a one-item receipt with
+        # a card block (taxi fare, parking, one coffee), not a slip.
+        card_signals = sum(
+            [
+                has_card or bool(_SLIP_CARD_EXTRA.search(raw_text)),
+                has_auth or bool(_SLIP_APPROVAL.search(raw_text)),
+                has_terminal or bool(_SLIP_TERMINAL_EXTRA.search(raw_text)),
+            ]
+        )
 
     if card_signals >= 2 and price_lines <= 1:
         # Card slip with no real items → payment confirmation
@@ -1267,9 +1890,16 @@ def parse_ocr_text(
     # Handle single-line OCR text (e.g. from YAML cache folding)
     raw_text = _preprocess_single_line(raw_text)
 
+    as_printed: dict[int, str] = {}
     try:
+        if doc_type in ("receipt", "invoice", "payment_confirmation"):
+            raw_text, as_printed = _group_amounts(raw_text)
         if doc_type == "receipt":
-            return _parse_receipt(raw_text, doc_type, hints=hints)
+            return _resolve_grouped_receipt(
+                raw_text,
+                as_printed,
+                lambda text: _parse_receipt(text, doc_type, hints=hints),
+            )
         elif doc_type == "invoice":
             return _parse_invoice(raw_text, hints=hints)
         elif doc_type == "payment_confirmation":
@@ -1292,6 +1922,150 @@ def parse_ocr_text(
 # ---------------------------------------------------------------------------
 # Receipt / Invoice parser
 # ---------------------------------------------------------------------------
+
+
+_AMOUNT_IN_NAME = re.compile(r"\d[.,]\d{2}(?!\d)")
+
+
+def _reading_cost(data: dict[str, Any]) -> tuple[float, int]:
+    """(gap between items and total, item names that swallowed an amount)."""
+    polluted = sum(
+        1
+        for i in data.get("line_items") or []
+        if _AMOUNT_IN_NAME.search(str(i.get("name") or ""))
+    )
+    return _items_total_gap(data), polluted
+
+
+def _items_total_gap(data: dict[str, Any]) -> float:
+    """How far the line items are from the total (inf when either is missing)."""
+    total = data.get("total")
+    items = data.get("line_items") or []
+    if not total or not items:
+        return float("inf")
+    try:
+        item_sum = sum(float(i.get("total_price") or 0) for i in items)
+    except TypeError, ValueError:
+        return float("inf")
+    return abs(float(total) - item_sum)
+
+
+# ---------------------------------------------------------------------------
+# Printed service charge (KZ/RU restaurant bills)
+# ---------------------------------------------------------------------------
+#
+# "Обслуживание 10% 5313.00", "% Обслуживания 2 740", Надбавка "Обслуживание":
+# +1 912,00. OWNER DECISION PENDING (round 8, ru-items:X-3): until it is made,
+# the charge is a separate line item (category adjustment, subcategory service,
+# like the card-slip Tip) so that the items add up to the total. Everything that
+# depends on that choice is in this function and _SERVICE_CHARGE_ITEM; a
+# fact-level field would replace both.
+_SERVICE_LABEL = re.compile(
+    r"о[бс]{1,2}лужив\w*|service\s*charge|serv\.?\s*chg|сервисн\w*\s+сбор",
+    re.IGNORECASE,
+)
+_PERCENT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+_DECIMAL_AMOUNT = re.compile(r"(?<![\d.,])\d+[.,]\d{2}(?!\d)")
+_TRAILING_INTEGER = re.compile(r"(\d{1,3}(?:[ \u00a0]\d{3})+|\d+)\s*$")
+
+
+def _service_charge_item(amount: float) -> dict[str, Any]:
+    """The line item for a printed service charge (see the block comment above)."""
+    return {
+        "name": "Обслуживание (service charge)",
+        "name_en": "Service charge",
+        "quantity": 1,
+        "unit_raw": None,
+        "unit_quantity": None,
+        "unit_price": amount,
+        "total_price": amount,
+        "tax_rate": None,
+        "tax_type": None,
+        "discount": None,
+        "brand": None,
+        "barcode": None,
+        "category": "adjustment",
+        "subcategory": "service",
+    }
+
+
+def _service_amount(lines: list[str], idx: int, label_end: int) -> float | None:
+    """The amount printed with a service-charge label (same line, else the next two)."""
+    for offset in range(3):
+        if idx + offset >= len(lines):
+            break
+        text = lines[idx + offset][label_end if offset == 0 else 0 :]
+        text = _PERCENT.sub(" ", text)
+        found = _DECIMAL_AMOUNT.findall(text)
+        if found:
+            return _parse_decimal(found[-1])
+        if offset == 0:
+            tail = _TRAILING_INTEGER.search(text.strip())
+            if tail and not _SERVICE_LABEL.search(tail.group(1)):
+                return _parse_decimal(re.sub(r"[ \u00a0]", "", tail.group(1)))
+    return None
+
+
+def _record_service_charge(lines: list[str], data: dict[str, Any]) -> bool:
+    """Add the printed service charge as a line item when it explains the total.
+
+    The charge is taken only when the items plus the charge equal the total
+    (to the cent), or, with no total, when the charge matches the printed
+    percentage of the items. An item that already is the charge is tagged, not
+    duplicated. Returns True when an item was added or tagged.
+    """
+    items: list[dict[str, Any]] = data.get("line_items") or []
+    if any(i.get("subcategory") == "service" for i in items):
+        return False
+    try:
+        items_sum = sum(float(i.get("total_price") or 0) for i in items)
+    except TypeError, ValueError:
+        return False
+    total = data.get("total")
+    for idx, line in enumerate(lines):
+        label = _SERVICE_LABEL.search(line)
+        if not label:
+            continue
+        amount = _service_amount(lines, idx, label.end())
+        if not amount or amount <= 0:
+            continue
+        existing = next(
+            (
+                i
+                for i in items
+                if _SERVICE_LABEL.search(str(i.get("name") or ""))
+                and abs(float(i.get("total_price") or 0) - amount) < 0.01
+            ),
+            None,
+        )
+        if existing is not None:
+            existing["category"], existing["subcategory"] = "adjustment", "service"
+            return True
+        pct = _PERCENT.search(line)
+        rate = _parse_decimal(pct.group(1)) if pct else None
+        if total:
+            fits = abs(items_sum + amount - float(total)) <= 0.02
+        else:
+            fits = rate is not None and abs(amount - items_sum * rate / 100) <= max(
+                1.0, 0.01 * amount
+            )
+        if fits:
+            items.append(_service_charge_item(amount))
+            data["line_items"] = items
+            return True
+    return False
+
+
+def _total_below_largest_item(data: dict[str, Any]) -> bool:
+    """True when the total is at most half of the largest priced line."""
+    try:
+        total = float(data["total"])
+        largest = max(
+            float(i.get("total_price") or 0) for i in data.get("line_items") or [{}]
+        )
+    except TypeError, ValueError, KeyError:
+        return False
+    return total > 0 and largest >= 2 * total
 
 
 def _try_layout(lines: list[str], layout_type: str) -> list[dict[str, Any]] | None:
@@ -1417,6 +2191,56 @@ def _extract_line_items_with_hints(
     return std_items
 
 
+# "ΑΓΚΙΝΑΡΕΣ 750g   6,98   5,00%": a VAT-rate column after the line amount
+# (Greek-Cypriot registers) hides the amount from the item patterns.
+_VAT_RATE_COLUMN = re.compile(r"(\d[.,]\d{2})\s+\d{1,2}[.,]\d{2}\s*%\s*$")
+
+
+# A column header "VAT%" / "ΦΠΑ%" / "НДС%" (the rate in a column after the line
+# amount: "2.000 RED BULL 4.20 19.00"), and the rates the receipt prints in its
+# VAT summary ("VAT1 19.00%").
+_VAT_PCT_HEADER = re.compile(r"(?<![\d%])\b(?:VAT|ΦΠΑ|НДС)\s*%", re.IGNORECASE)
+_PRINTED_VAT_RATE = re.compile(
+    r"(?:VAT|ΦΠΑ|НДС)\s*\d?\s*[:=]?\s*(\d{1,2}(?:[.,]\d{1,2})?)\s*%", re.IGNORECASE
+)
+_AMOUNT_THEN_RATE = re.compile(r"^(.*\d[.,]\d{2})\s+(\d{1,2}[.,]\d{2})\s*$")
+
+
+def _strip_vat_rate_column(lines: list[str]) -> list[str]:
+    """Drop a trailing VAT-rate column.
+
+    Two shapes: a rate with a percent sign on at least two lines, or a bare
+    rate under a "VAT%" column header (only on rows below the header, and
+    only when the value is a rate the receipt prints in its VAT summary:
+    "VAT1 19.00%").
+    """
+    if sum(1 for ln in lines if _VAT_RATE_COLUMN.search(ln)) >= 2:
+        return [_VAT_RATE_COLUMN.sub(r"\1", ln).rstrip() for ln in lines]
+    header = next((i for i, ln in enumerate(lines) if _VAT_PCT_HEADER.search(ln)), None)
+    if header is not None:
+        rates = {
+            _parse_decimal(m.group(1))
+            for ln in lines
+            for m in _PRINTED_VAT_RATE.finditer(ln)
+        }
+        if not rates:
+            return lines
+        out = list(lines)
+        for i in range(header + 1, len(lines)):
+            m = _AMOUNT_THEN_RATE.match(lines[i].strip())
+            if m and _parse_decimal(m.group(2)) in rates:
+                out[i] = m.group(1)
+        return out
+    return lines
+
+
+# A summary row, never an item; a quantity or code before the word ("2 Subtotal")
+# makes it a product line, so only a name that starts with it counts.
+_SUBTOTAL_ROW = re.compile(
+    r"\s*(?:sub\s*-?\s*total|μερικ\w*\s+σ[υύ]νολο)\b", re.IGNORECASE
+)
+
+
 def _parse_receipt(
     raw_text: str, doc_type: str, hints: ParserHints | None = None
 ) -> ParseResult:
@@ -1452,7 +2276,11 @@ def _parse_receipt(
     tax_map = _extract_tax_summary(raw_text)
 
     # Pass 6: Line items (prefer hinted layout, fallback to auto-detect)
-    items = _extract_line_items_with_hints(lines, tax_map, hints, data)
+    items = _extract_line_items_with_hints(
+        _strip_vat_rate_column(lines), tax_map, hints, data
+    )
+    # A "Subtotal 3.53" summary row that the item pass took for an item
+    items = [i for i in items if not _SUBTOTAL_ROW.match(str(i.get("name") or ""))]
     data["line_items"] = items
     item_count = len(items)
     fc["line_items"] = min(1.0, item_count / 3) if item_count > 0 else 0.0
@@ -1461,6 +2289,33 @@ def _parse_receipt(
     _extract_totals(lines, data, hints=hints)
     fc["total"] = 1.0 if data.get("total") else 0.2
 
+    # Pass 7b: RU/KZ fiscal receipt layouts (items + footer vendor)
+    if apply_fiscal_receipt(raw_text, lines, data):
+        items = data["line_items"]
+        item_count = len(items)
+        fc["vendor"] = 1.0 if data.get("vendor") else 0.0
+    # Pass 7c: US layouts (tax on top of the subtotal, tax flags, weighed and
+    # counted rows, tips and gratuity, hotel folios, fuel)
+    if apply_us_receipt(raw_text, lines, data):
+        items = data["line_items"]
+        item_count = len(items)
+        fc["total"] = 1.0 if data.get("total") else 0.2
+        fc["date"] = 1.0 if data.get("date") else 0.0
+    fc["line_items"] = _line_items_confidence(items, data)
+
+    # Paid partly in cash and partly by card ("CASH $21.00 / CHARGE1 $102.18")
+    _record_split_tender(lines, data)
+
+    # Printed service charge ("Обслуживание 10%"): a line item, so that the
+    # items add up to the total.
+    if _record_service_charge(lines, data):
+        item_count = len(data["line_items"])
+
+    # A total far below its own largest item is a misread (a thousands group
+    # read as part of the name): do not let the footer micro-prompt skip it.
+    if data.get("total") and _total_below_largest_item(data):
+        fc["total"] = 0.3
+
     # Infer language from matched patterns
     if not data.get("_detected_language"):
         total_marker = (data.get("_total_marker") or "").lower()
@@ -1468,7 +2323,7 @@ def _parse_receipt(
             data["_detected_language"] = "el"
         elif any(m in total_marker for m in ("gesamt", "summe", "mwst")):
             data["_detected_language"] = "de"
-        elif any(m in total_marker for m in ("итого", "всего", "ндс")):
+        elif any(m in total_marker for m in ("итог", "всего", "ндс")):
             data["_detected_language"] = "ru"
         else:
             data["_detected_language"] = "en"
@@ -1539,6 +2394,10 @@ def _extract_header(
     vendor = None
     legal_name = None
     address_parts: list[str] = []
+    address_closed = False
+    registration_seen = False
+    previous_line = ""
+    header_lines_seen = 0
 
     for idx, line in enumerate(lines):
         if idx >= max_header_scan:
@@ -1546,11 +2405,44 @@ def _extract_header(
         stripped = line.strip()
         if not stripped:
             continue
+        before, previous_line = previous_line, stripped
+        header_lines_seen += 1
 
         # Check for phone
         phone_match = _PHONE_PATTERN.search(stripped)
         if phone_match:
             data["vendor_phone"] = phone_match.group(1).strip()
+            # "Germasogia Tel. 25221192": the town ends the address block.
+            # Only when the address line before ends open (a trailing comma or
+            # a postcode), and the text is a new word, not the vendor again.
+            locality = _locality_before_phone(stripped[: phone_match.start()])
+            if (
+                locality
+                and vendor
+                and address_parts
+                and not address_closed
+                and len(address_parts) < 2
+                and _ADDRESS_ENDS_OPEN.search(address_parts[-1])
+                and locality.casefold() not in vendor.casefold()
+                and locality.casefold() not in " ".join(address_parts).casefold()
+            ):
+                address_parts.append(locality)
+            continue
+
+        # A phone alone on its line, after the address and before any
+        # registration line, is the vendor's ("Limassol" / "96746414").
+        bare_phone = _BARE_CY_PHONE.fullmatch(stripped)
+        if (
+            bare_phone
+            and vendor
+            and address_parts
+            and not address_closed
+            and not registration_seen
+            and header_lines_seen <= _BARE_PHONE_MAX_LINE
+            and "vendor_phone" not in data
+            and not _ID_LABEL_LINE.search(before)
+        ):
+            data["vendor_phone"] = stripped
             continue
 
         # Check for registration numbers (VAT, TIC, combined)
@@ -1567,40 +2459,100 @@ def _extract_header(
             # Try VAT-specific patterns
             for pat in _VAT_PATTERNS:
                 reg_match = pat.search(stripped)
-                if reg_match:
-                    data["vendor_vat"] = _clean_vat_value(reg_match.group(1))
+                if reg_match and _plausible_vat(_clean_vat_value(reg_match.group(1))):
+                    value = _clean_vat_value(reg_match.group(1))
+                    if _AFM_SPAN.match(reg_match.group(0)) and _CY_TIC_SHAPE.fullmatch(
+                        value
+                    ):
+                        data["vendor_tax_id"] = value
+                    else:
+                        data["vendor_vat"] = value
                     matched_reg = True
                     break
+            if not matched_reg:
+                junk = _BARE_CY_VAT_WITH_JUNK.match(stripped)
+                if junk:
+                    candidate = _clean_vat_value(junk.group(1))
+                    if eu_vat_valid(candidate):
+                        data["vendor_vat"] = candidate
+                        matched_reg = True
+            if matched_reg:
+                # "V.A.T. No.: 10154482 N T.L.C. No.: 12154482 P": a TIC on the
+                # VAT line.
+                tic = _TIC_VARIANT.search(stripped)
+                if tic and "vendor_tax_id" not in data:
+                    data["vendor_tax_id"] = _clean_vat_value(tic.group(1))
 
         if not matched_reg:
             # Try Tax ID patterns (TIC, TIN, Steuernummer, ИНН)
+            tic_variant = _TIC_VARIANT.search(stripped)
+            if tic_variant:
+                data["vendor_tax_id"] = _clean_vat_value(tic_variant.group(1))
+                matched_reg = True
+        if not matched_reg:
+            for pat in _EIN_PATTERNS:
+                ein = pat.search(stripped)
+                if ein:
+                    digits = ein.group(1).replace("-", "")
+                    data["vendor_tax_id"] = f"{digits[:2]}-{digits[2:]}"
+                    matched_reg = True
+                    break
+        if not matched_reg:
             for pat in _TAX_ID_PATTERNS:
                 tax_match = pat.search(stripped)
                 if tax_match:
-                    data["vendor_tax_id"] = tax_match.group(1).strip()
+                    data["vendor_tax_id"] = re.sub(
+                        r"\s+", " ", tax_match.group(1).strip()
+                    )
                     matched_reg = True
                     break
 
         if matched_reg:
+            registration_seen = True
             continue
 
         # Not a registration line — could be vendor or address
+        banner_inner = _unwrap_star_banner(stripped)
+        if banner_inner is not None:
+            if not banner_inner:
+                continue
+            stripped = banner_inner
         if _is_noise_line(stripped):
+            continue
+
+        # An email address is neither vendor, address nor website.
+        if _EMAIL_LINE.fullmatch(stripped.strip(" ,;.")):
             continue
 
         # Check if this looks like a price line (item section started)
         if _PRICE_PATTERN.search(stripped):
             break
 
-        # Check if it looks like a date line
-        if re.search(r"\d{1,2}[/.]\d{1,2}[/.]\d{4}", stripped):
+        # Check if it looks like a date line ("12/02/2026", "Date Feb 12, 2026")
+        if re.search(r"\d{1,2}[/.-]\d{1,2}[/.-]\d{4}", stripped) or _DATE_LABEL.match(
+            stripped
+        ):
             if vendor:
                 break
             continue
 
+        if vendor and _ID_LINE.fullmatch(stripped.lower()):
+            # A receipt / transaction id is never address text; after an
+            # address it ends the header's address block.
+            if address_parts:
+                address_closed = True
+            continue
+
+        if vendor is None and (
+            _is_generic_doc_title(stripped) or _is_decoration_line(stripped)
+        ):
+            continue  # a heading above the shop name, not the shop
+
         if vendor is None:
             vendor = stripped
             data["vendor"] = vendor
+        elif address_closed:
+            continue
         elif legal_name is None and not address_parts and _has_legal_suffix(stripped):
             # Line immediately after vendor with legal suffix → legal name
             legal_name = stripped
@@ -1613,7 +2565,8 @@ def _extract_header(
             address_parts.append(stripped)
 
     if address_parts:
-        data["vendor_address"] = ", ".join(address_parts)
+        parts = [p.strip().strip(",").strip() for p in address_parts]
+        data["vendor_address"] = ", ".join(p for p in parts if p)
 
     if not vendor:
         gaps.append("vendor")
@@ -1626,20 +2579,196 @@ def _normalize_time(raw_time: str) -> str:
     Returns "HH:MM" or "HH:MM:SS" in 24-hour format.
     """
     s = raw_time.strip()
-    # Detect AM/PM suffix
-    ampm_match = re.match(r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])", s)
+    # "11.59:48" (dot, then colon): the dot is a mistyped colon.
+    s = re.sub(r"^(\d{1,2})\.(\d{2}:\d{2})", r"\1:\2", s)
+    # Detect AM/PM suffix (also Greek "μ.μ." / "π.μ.")
+    ampm_match = re.match(
+        r"(\d{1,2}):(\d{2})(?::(\d{2}))?[ \t]*(" + _MERIDIEM + r")", s
+    )
     if ampm_match:
         hour = int(ampm_match.group(1))
         minute = ampm_match.group(2)
         second = ampm_match.group(3)
-        meridiem = ampm_match.group(4).upper()
-        if meridiem == "PM" and hour != 12:
+        pm = _meridiem_is_pm(ampm_match.group(4))
+        if hour > 12:  # already 24-hour ("19:45 PM")
+            pm = None
+        if pm and hour != 12:
             hour += 12
-        elif meridiem == "AM" and hour == 12:
+        elif pm is False and hour == 12:
             hour = 0
         base = f"{hour:02d}:{minute}"
         return f"{base}:{second}" if second else base
-    return s
+    return re.sub(r"^(\d):", r"0\1:", s)
+
+
+_CLOCK_VALUE = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?")
+
+
+def normalize_time_value(raw: Any) -> str | None:
+    """Return ``raw`` as a zero-padded 24-hour "HH:MM[:SS]", or None if invalid.
+
+    Accepts the strings parsers and LLMs produce ("9:14:56", "3:21", "6:35 PM").
+    An hour above 23, a minute or second above 59, or text that is not a
+    clock time gives None (logged) so that an invalid time is never stored
+    ("27:04" from "T13:27:04" read after the wrong separator).
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    # "2026-11-13T14:30:00.250Z" or "14:30:00.250": keep the clock
+    stamp = re.search(r"\d{4}-\d{2}-\d{2}[T ]\s*(\d{1,2}:\d{2}(?::\d{2})?)", text)
+    if stamp:
+        text = stamp.group(1)
+    text = re.sub(r"(\d{1,2}:\d{2}:\d{2})\.\d+Z?$", r"\1", text)
+    # A zone suffix on a bare clock ("14:30Z", "14:30:00+02:00"): the printed
+    # clock is kept, the zone is not a receipt field.
+    text = re.sub(
+        r"^(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:Z|[+-]\d{2}(?::?\d{2})?)$", r"\1", text
+    )
+    # "14.30" / "14h30": a model's variants of "14:30"
+    text = re.sub(r"^(\d{1,2})[.h](\d{2})$", r"\1:\2", text)
+    text = _normalize_time(text)
+    m = _CLOCK_VALUE.fullmatch(text)
+    if m:
+        hour, minute = int(m.group(1)), int(m.group(2))
+        second = int(m.group(3)) if m.group(3) else None
+        if hour <= 23 and minute <= 59 and (second is None or second <= 59):
+            base = f"{hour:02d}:{minute:02d}"
+            return f"{base}:{second:02d}" if second is not None else base
+    logger.warning("Dropping invalid time value %r", raw)
+    return None
+
+
+# Labels of dates printed on a product rather than the purchase ("Exp 03-Dec-25").
+_PRODUCT_DATE_LABEL = re.compile(
+    r"\b(?:exp(?:iry|ires|\.)?|best\s+before|bb|use\s+by|batch|lot)\b",
+    re.IGNORECASE,
+)
+
+# Labels of a date that lies in the future or ends a period: next vaccination,
+# due date, "valid until", renewal, warranty. Never the date of the purchase.
+_FUTURE_DATE_LABEL = re.compile(
+    r"(?<!\w)(?:next|due|valid\s+(?:until|till|to|thru|through)|validity"
+    r"|until|expir\w*|renew\w*|booster|follow[- ]?up|warranty|re-?check"
+    r"|επόμεν\w*|λήξ\w*|ισχύει|ισχυει|до|годен|годна|следующ\w*|срок\w*)(?!\w)",
+    re.IGNORECASE,
+)
+
+# A label that marks the document date ("Date:", "Дата", "ΗΜΕΡ:", "Fecha").
+_DOC_DATE_LABEL = re.compile(
+    r"(?<!\w)(?:date|дата|ημερομηνία|ημερομηνια|ημερ|ημ|hmep|fecha|datum)\s*[.:]",
+    re.IGNORECASE,
+)
+# How far back from a date its label is looked up (characters on its own line).
+_DATE_LABEL_WINDOW = 30
+
+
+def _numeric_date(first: str, second: str, year: str, mdy: bool) -> date | None:
+    """A numeric ``first/second/year`` date: day-first, or month-first for the US.
+
+    A month-first reading that is not a date (``18/12/2026``) falls back to
+    day-first, so a misdetected country still reads an unambiguous date.
+    """
+    if mdy:
+        try:
+            return date(int(year), int(first), int(second))
+        except ValueError:
+            pass
+    return _parse_date(f"{first}/{second}/{year}")
+
+
+def _date_from_match(
+    fmt_type: str, match: re.Match[str], mdy: bool = False
+) -> tuple[str, str | None] | None:
+    """The ISO date (and the time printed with it) of one date-pattern match.
+
+    ``mdy`` reads ``12/05/2026`` as 5 December (a US document).
+    """
+    if fmt_type == "dmy_time":
+        parsed = _numeric_date(match.group(1), match.group(2), match.group(3), mdy)
+        return (parsed.isoformat(), _normalize_time(match.group(4))) if parsed else None
+    if fmt_type == "dmy":
+        parsed = _numeric_date(match.group(1), match.group(2), match.group(3), mdy)
+        return (parsed.isoformat(), None) if parsed else None
+    if fmt_type in ("dmy2_time", "dmy2"):
+        parsed = _numeric_date(
+            match.group(1), match.group(2), f"20{match.group(3)}", mdy
+        )
+        if not parsed:
+            return None
+        time = _normalize_time(match.group(4)) if fmt_type == "dmy2_time" else None
+        return parsed.isoformat(), time
+    if fmt_type == "ymd":
+        parsed = _parse_date(f"{match.group(1)}-{match.group(2)}-{match.group(3)}")
+        return (parsed.isoformat(), None) if parsed else None
+    if fmt_type == "mdy_en":
+        month = _MONTH_NAMES.get(match.group(1).lower()[:3])
+        if month:
+            return f"{match.group(3)}-{month}-{match.group(2).zfill(2)}", None
+        return None
+    if fmt_type in ("dmy_en", "dmy_en_dash"):
+        month = _MONTH_NAMES.get(match.group(2).lower()[:3])
+        year = match.group(3)
+        if len(year) == 2:
+            year = f"20{year}"
+        if month:
+            parsed = _parse_date(f"{match.group(1)}/{month}/{year}")
+            if parsed:
+                return parsed.isoformat(), None
+    return None
+
+
+def _date_candidates(
+    raw_text: str, patterns: list[tuple[str, str]], mdy: bool = False
+) -> list[tuple[tuple[int, int, int], str, str | None, str]]:
+    """Every date in the text as (rank, iso date, time, format), best first.
+
+    Dates labelled as an expiry, batch, next visit or due date are dropped
+    (kept only when no other date exists). The rest keep the pattern priority
+    of the format list; inside one format a "Date:"-labelled date comes before
+    an unlabelled one, then the earlier position wins.
+    """
+    kept: list[tuple[tuple[int, int, int], str, str | None, str]] = []
+    labelled_future: list[tuple[tuple[int, int, int], str, str | None, str]] = []
+    for order, (pattern_str, fmt_type) in enumerate(patterns):
+        for m in re.finditer(pattern_str, raw_text, re.IGNORECASE):
+            found = _date_from_match(fmt_type, m, mdy)
+            if not found:
+                continue
+            iso, time = found
+            line_start = raw_text.rfind("\n", 0, m.start()) + 1
+            window = raw_text[
+                max(line_start, m.start() - _DATE_LABEL_WINDOW) : m.start()
+            ]
+            labelled = bool(_DOC_DATE_LABEL.search(window))
+            rank = (order, -int(labelled), m.start())
+            entry = (rank, iso, time, fmt_type)
+            if fmt_type == "dmy_en_dash" and _PRODUCT_DATE_LABEL.search(
+                raw_text[line_start : m.start()]
+            ):
+                continue  # as before: only this pattern skips product dates
+            if _FUTURE_DATE_LABEL.search(window):
+                labelled_future.append(entry)
+            else:
+                kept.append(entry)
+    return sorted(kept or labelled_future)
+
+
+def _first_purchase_time(raw_text: str) -> re.Match[str] | None:
+    """The first standalone time that does not belong to a future-dated line.
+
+    "Next appointment: 20/12/2026 10:00" is dropped as a date; its time must
+    not be paired with the purchase date from another line.
+    """
+    for m in _TIME_PATTERN.finditer(raw_text):
+        line_start = raw_text.rfind("\n", 0, m.start()) + 1
+        prefix = raw_text[line_start : m.start()]
+        if _FUTURE_DATE_LABEL.search(prefix[-(_DATE_LABEL_WINDOW + 12) :]):
+            continue
+        return m
+    return None
 
 
 def _extract_date_time(
@@ -1655,48 +2784,134 @@ def _extract_date_time(
         hinted = [(p, f) for p, f in patterns if f == hints.date_format]
         rest = [(p, f) for p, f in patterns if f != hints.date_format]
         patterns = hinted + rest
-    for pattern_str, fmt_type in patterns:
-        match = re.search(pattern_str, raw_text, re.IGNORECASE)
-        if match:
-            if fmt_type == "dmy_time":
-                raw = f"{match.group(1)}/{match.group(2)}/{match.group(3)}"
-                parsed = _parse_date(raw)
-                if parsed:
-                    data["date"] = parsed.isoformat()
-                    data["time"] = _normalize_time(match.group(4))
-            elif fmt_type == "dmy":
-                raw = f"{match.group(1)}/{match.group(2)}/{match.group(3)}"
-                parsed = _parse_date(raw)
-                if parsed:
-                    data["date"] = parsed.isoformat()
-            elif fmt_type == "ymd":
-                raw = f"{match.group(1)}-{match.group(2)}-{match.group(3)}"
-                parsed = _parse_date(raw)
-                if parsed:
-                    data["date"] = parsed.isoformat()
-            elif fmt_type == "mdy_en":
-                month = _MONTH_NAMES.get(match.group(1).lower()[:3])
-                d, y = match.group(2), match.group(3)
-                if month:
-                    data["date"] = f"{y}-{month}-{d.zfill(2)}"
-            elif fmt_type == "dmy_en":
-                d = match.group(1)
-                month = _MONTH_NAMES.get(match.group(2).lower()[:3])
-                y = match.group(3)
-                if month:
-                    data["date"] = f"{y}-{month}-{d.zfill(2)}"
-            if "date" in data:
-                data["_date_format"] = fmt_type
-            break
+    candidates = _date_candidates(raw_text, patterns, mdy=is_us_text(raw_text))
+    if candidates:
+        _, iso, time, fmt_type = candidates[0]
+        data["date"] = iso
+        if time:
+            data["time"] = time
+        data["_date_format"] = fmt_type
+
+    if "time" in data:
+        valid_time = normalize_time_value(data["time"])
+        if valid_time:
+            data["time"] = valid_time
+        else:
+            del data["time"]
 
     # If no time captured yet, look for standalone time
     if "time" not in data:
-        time_match = _TIME_PATTERN.search(raw_text)
+        time_match = _first_purchase_time(raw_text)
         if time_match:
             data["time"] = _normalize_time(time_match.group(1))
 
+    _apply_guest_bill_time(raw_text, data)
+
     if "date" not in data:
         gaps.append("date")
+
+
+# Restaurant guest bills print when the order was opened ("Открыт 14:16") and
+# sometimes when it was closed or printed ("Закрыт 18:42", "Печать 12:04").
+# The open time can precede the card slip by hours, so it is not the time of
+# the purchase.
+_GUEST_BILL_TIME = (
+    r"\s*:?\s*(?:\d{1,2}[/.]\d{1,2}[/.]\d{2,4}\s+)?(\d{1,2}:\d{2}(?::\d{2})?)"
+)
+# "Открыт" as a whole word: "Кассовая смена открыта" (shift opened) is not an order.
+_ORDER_OPENED_RE = re.compile(r"(?<!\w)Открыт\b" + _GUEST_BILL_TIME, re.IGNORECASE)
+_ORDER_CLOSED_RE = re.compile(
+    r"(?<!\w)(?:Закрыт|Печать|Распечатан\w*|Расчет|Расчёт)\b" + _GUEST_BILL_TIME,
+    re.IGNORECASE,
+)
+
+
+def _apply_guest_bill_time(raw_text: str, data: dict[str, Any]) -> None:
+    """Prefer the close/print time of a guest bill over its order-open time.
+
+    With a Закрыт/Печать time, that is the document time. With only an
+    Открыт time, the document time is left empty (or taken from another time
+    on the page); the open time goes to ``_order_opened_time``, which is not
+    persisted.
+    """
+    opened = _ORDER_OPENED_RE.search(raw_text)
+    if not opened:
+        return
+    opened_time = _normalize_time(opened.group(1))
+    data["_order_opened_time"] = opened_time
+    closed = _ORDER_CLOSED_RE.search(raw_text)
+    if closed:
+        data["time"] = _normalize_time(closed.group(1))
+        return
+    if data.get("time") != opened_time:
+        return
+    del data["time"]
+    masked = _ORDER_OPENED_RE.sub(" ", raw_text)
+    other = _TIME_PATTERN.search(masked)
+    if other:
+        data["time"] = _normalize_time(other.group(1))
+
+
+# A tender row: a payment word and its amount ("CASH $21.00", "CHARGE1 $102.18",
+# "VISA: 19,82", "Μετρητά 10,00"). Card numbers have no decimals and never match.
+_TENDER_AMOUNT = (
+    r"[:\s]*(?:[$€£₽]|EUR|CAD|USD)?\s?(\d{1,6}[.,]\d{2})\s*(?:[$€£₽]|EUR|CAD|USD)?\s*$"
+)
+_CASH_TENDER = re.compile(
+    r"^\W*(?:CASH|ESP[EÈ]CES|COMPTANT|ΜΕΤΡΗΤΑ|НАЛИЧН\w*|NAKIT|BARGELD|BAR|EFECTIVO|CONTANTI)\b"
+    + _TENDER_AMOUNT,
+    re.IGNORECASE,
+)
+_CARD_TENDER = re.compile(
+    r"^\W*(?:VISA|MASTER\s*CARD|MC|AMEX|DEBIT|CREDIT|CARD|CARTE|CHARGE\d*|"
+    r"INTERAC|ΚΑΡΤΑ|КАРТ\w*|БЕЗНАЛ\w*|KART|KREDI\w*)(?:\s+CARD)?\b" + _TENDER_AMOUNT,
+    re.IGNORECASE,
+)
+_CHANGE_TENDER = re.compile(
+    r"^\W*(?:CHANGE|MONNAIE|RENDU|ΡΕΣΤΑ|СДАЧА|PARA\s+[ÜU]ST[ÜU]|WECHSELGELD|R[ÜU]CKGELD)\b"
+    + _TENDER_AMOUNT,
+    re.IGNORECASE,
+)
+
+
+def _record_split_tender(lines: list[str], data: dict[str, Any]) -> None:
+    """Set ``payments`` when the receipt was paid partly in cash, partly by card.
+
+    The first cash row less the change, plus the first card row, must make the
+    printed total, and the card part must be smaller than the total (a card
+    payment of the whole total with a cash row of 0.00 is no split). The card
+    slip of such a bill prints only the card part; formation pairs it with
+    that part (``BundleSummary.split_card``).
+    """
+    total = data.get("total")
+    if total is None:
+        return
+    # Tender rows follow the total; above it, "BAR $21.00" is an item.
+    start = next((i for i, ln in enumerate(lines) if _is_total_marker(ln)), None)
+    if start is None:
+        return
+    found: dict[str, float] = {}
+    for line in lines[start + 1 :]:
+        for kind, pattern in (
+            ("cash", _CASH_TENDER),
+            ("card", _CARD_TENDER),
+            ("change", _CHANGE_TENDER),
+        ):
+            m = pattern.match(line.strip())
+            if m and kind not in found:
+                found[kind] = float(m.group(1).replace(",", "."))
+                break
+    cash = round(found.get("cash", 0.0) - found.get("change", 0.0), 2)
+    card = found.get("card", 0.0)
+    if cash <= 0 or card <= 0 or card >= float(total) - 0.02:
+        return
+    if abs(cash + card - float(total)) > 0.02:
+        return
+    data["payments"] = [
+        {"method": "cash", "amount": cash},
+        {"method": "card", "amount": card},
+    ]
+    data["payment_method"] = "cash + card"
 
 
 def _extract_payment(raw_text: str, data: dict[str, Any]) -> None:
@@ -1713,13 +2928,11 @@ def _extract_payment(raw_text: str, data: dict[str, Any]) -> None:
         data["payment_method"] = "card"
 
     # Card last 4
-    for pat in _CARD_LAST4_PATTERNS:
-        m = pat.search(raw_text)
-        if m:
-            data["card_last4"] = m.group(1)
-            if "payment_method" not in data:
-                data["payment_method"] = "card"
-            break
+    last4 = _find_card_last4(raw_text)
+    if last4:
+        data["card_last4"] = last4
+        if "payment_method" not in data:
+            data["payment_method"] = "card"
 
     # Auth code
     auth_match = _AUTH_CODE_PATTERN.search(raw_text)
@@ -1727,14 +2940,14 @@ def _extract_payment(raw_text: str, data: dict[str, Any]) -> None:
         data["authorization_code"] = auth_match.group(1)
 
     # Terminal ID
-    term_match = _TERMINAL_ID_PATTERN.search(raw_text)
-    if term_match:
-        data["terminal_id"] = term_match.group(1)
+    terminal_id = _first_id_value(_TERMINAL_ID_PATTERN, raw_text)
+    if terminal_id:
+        data["terminal_id"] = terminal_id
 
     # Merchant ID
-    mid_match = _MERCHANT_ID_PATTERN.search(raw_text)
-    if mid_match:
-        data["merchant_id"] = mid_match.group(1)
+    merchant_id = _first_id_value(_MERCHANT_ID_PATTERN, raw_text)
+    if merchant_id:
+        data["merchant_id"] = merchant_id
 
     # Contactless / cash detection
     if "payment_method" not in data:
@@ -2874,24 +4087,96 @@ def _is_greek_total_line(line: str) -> bool:
     return bool(_GREEK_TOTAL_OCR_PATTERN.match(greek))
 
 
+# Russian/Kazakh fiscal-receipt lines that are never items. Anchored at the
+# line start (or whole-word) so a product such as "Соус без НДС-маркировки"
+# is not caught by a bare substring. OCR often reads НДС as "НАС"/"НДС".
+_RU_FISCAL_NON_ITEM_RE = re.compile(
+    r"^(?:"
+    r"(?:сумма\s+)?(?:без\s+)?н[даa]с\b"  # НДС 20%, БЕЗ НДС, OCR "НАС"
+    r"|н[даa]с\s+не\s+облагается"
+    r"|не\s+облагается"
+    r"|без\s+налог"
+    r"|итог|всего\b|к\s+оплате"
+    r"|безнал|наличными|электронными|получено|сдача"
+    r"|кассир|смена\b|чек\s*№|приход\b|возврат\s+прихода"
+    r"|инн\b|кпп\b|огрн|рн\s+ккт|зн\s+ккт|ккт\b|ккм\b|рнм\b|знм\b"
+    r"|фн\b|фд\b|фп\b|фпд\b|сно\b|снo\b"
+    r"|место\s+расчетов|место\s+расчётов|адрес\s+расчетов"
+    r"|сайт\s+фнс|nalog|отсканируйте|qr[\s-]*код"
+    r"|признак\s+(?:способа|предмета)|полный\s+расчет|полный\s+расчёт"
+    r"|код\s+ответа|код\s+авторизации|rrn\b|терминал|мерчант|одобрено"
+    r"|оплата\s+(?:картой|по\s+карте)|спасибо"
+    r"|стол\s*[:№]|заказ\s*[:№]|гостей\b|официант"
+    # per-item payment attributes, bank-slip and loyalty lines, and OCR
+    # forms of НДС / Кассовый чек ("СУИМА БЕЗ НАС", "Касссовый чек")
+    r"|пластиков\w*\s+карт|оплата\s+кредита|плате[жz%]\s*(?:[=≡]|\d|$)"
+    r"|кас+овый\s+чек|начислено\s+баллов|списано\s+баллов"
+    r"|сбер\s*чаевые|отзывы\s+и\s+чаевые|чаевые\s+(?:не\s+включ|для\s+официант)"
+    r"|комисси[яи]\s+за\s+операци|сумма\s*\(руб"
+    r"|су[иm]ма\s+без\s+н[даa]с"
+    r")"
+)
+
+
+def _line_items_confidence(items: list[dict[str, Any]], data: dict[str, Any]) -> float:
+    """Confidence in the parsed items: how many, and do they fit the total.
+
+    ``min(1, n/3)`` alone rewards over-splitting (27 spurious items score
+    1.0). Items that add up to more than the printed total, beyond a printed
+    discount, are probably duplicated or footer lines: 0.5, so the LLM sees
+    the items instead of only enriching them. Items that add up to less are
+    scored as before (a service charge, a tip or tax-exclusive prices explain
+    a short sum).
+    """
+    n = len(items)
+    if n == 0:
+        return 0.0
+    conf = min(1.0, n / 3)
+    try:
+        total = float(data.get("total") or data.get("amount") or 0)
+        priced = [
+            float(i["total_price"]) for i in items if i.get("total_price") is not None
+        ]
+        discount = abs(float(data.get("discount") or 0))
+    except TypeError, ValueError:
+        return conf
+    if not total or not priced:
+        return conf
+    excess = sum(priced) - total
+    if excess > max(0.02, 0.01 * abs(total)) and (
+        not discount or abs(excess - discount) > max(0.02, 0.01 * abs(total))
+    ):
+        return min(conf, 0.5)
+    return conf
+
+
+# Card and cash words as whole words: "chips" (tortilla chips, a chocolate chip
+# cookie) and "cashews" are products. "chip" is a payment line only as the
+# slip's entry mode ("Entry: CHIP", "CHIP READ", a line that starts with it).
+_PAYMENT_WORD_RE = re.compile(
+    r"\bvisa\b|\bcash\b|^chip\b|\bchip\s+(?:read|card|pin|&)|"
+    r"\bentry\s*(?:mode)?\s*:?\s*chip\b"
+)
+
+
 def _is_non_item_line(line: str) -> bool:
     """Check if a line is clearly not a line item."""
     low = line.strip().lower()
 
     # Payment / card info lines
+    if _PAYMENT_WORD_RE.search(low):
+        return True
     if any(
         kw in low
         for kw in [
-            "visa",
             "mastercard",
             "auth no",
             "terminal",
             "cardholder",
             "approved",
             "contactless",
-            "chip",
             "change due",
-            "cash",
+            "cashier",
             "tendered",
             "amount eur",
             "amount usd",
@@ -2925,6 +4210,10 @@ def _is_non_item_line(line: str) -> bool:
         return True
     # RU: "в т.ч. НДС" = "including VAT" — not a line item
     if "в т.ч." in low:
+        return True
+    # RU/KZ fiscal-receipt boilerplate (54-FZ footer, VAT notes, payment and
+    # card-slip lines) that OCR/LLM promote to items.
+    if _RU_FISCAL_NON_ITEM_RE.search(low):
         return True
     # Garbled VAT summary headers from OCR (e.g., "VAT RatVAT Amount Amount")
     if re.match(r"vat\s*rat", low):
@@ -3127,6 +4416,12 @@ def filter_pollution_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+# RU "ИТОГ" grand total (not ПОДЫТОГ / "ИТОГ БЕЗ СКИДОК", handled as subtotal).
+_RU_ITOG_RE = re.compile(
+    r"(?:^|(?<=[\s:]))итог(?:\s+с\s+уч[её]том\s+скидок)?\s*(?:[:=]|$|\s+\d)"
+)
+
+
 def _extract_totals(
     lines: list[str], data: dict[str, Any], *, hints: ParserHints | None = None
 ) -> None:
@@ -3142,7 +4437,7 @@ def _extract_totals(
                     data["_total_marker"] = hints.total_marker
                     break
 
-    for line in lines:
+    for idx, line in enumerate(lines):
         stripped = line.strip()
         low = stripped.lower()
 
@@ -3156,6 +4451,10 @@ def _extract_totals(
                 "zwischensumme",
                 "μερικο συνολο",
                 "промежуточный итог",
+                "подытог",
+                "итог без скид",
+                "итого без скид",
+                "общая стоимость",
             ]
         ):
             amount = _extract_amount_from_line(stripped)
@@ -3174,8 +4473,17 @@ def _extract_totals(
         # Tax / VAT amount (skip summary lines)
         if not re.match(r"taxable\s+\d", low) and not re.match(r"mwst\.?\s+[a-e]", low):
             for pat in _TAX_MARKERS:
-                if pat.search(stripped):
-                    amount = _extract_amount_from_line(stripped)
+                tax_m = pat.search(stripped)
+                if tax_m:
+                    # "Net 6.48 Tax 0.32 Gross 6.80": the amount after the
+                    # tax label, else the line's last amount.
+                    amount = (
+                        _labelled_tax_amount(stripped, pat)
+                        if _LABELLED_AMOUNTS.search(stripped)
+                        else None
+                    )
+                    if amount is None:
+                        amount = _extract_amount_from_line(stripped)
                     if amount is not None:
                         data["tax"] = amount
                     break
@@ -3186,15 +4494,29 @@ def _extract_totals(
             or re.match(r"^gesamt\b", low)
             or re.match(r"^gesamtbetrag\b", low)
         ):
-            amount = _extract_amount_from_line(stripped)
+            amount = _amount_on_line_or_next(lines, idx)
             if amount is not None:
                 data["total"] = amount
                 data["_total_marker"] = stripped.split()[0]
         elif re.match(r"^(?:всего к оплате|всего|итого)\b", low):
-            amount = _extract_amount_from_line(stripped)
+            # "ИТОГО К ОПЛАТЕ:" with the amount alone on the next line
+            amount = _amount_on_line_or_next(lines, idx)
             if amount is not None:
                 data["total"] = amount
                 data["_total_marker"] = stripped.split()[0]
+        elif _RU_ITOG_RE.search(low):
+            # RU fiscal: "ИТОГ =342.00", "ОКРУГЛЕНИЕ: 0.00 ИТОГ: 4288.01",
+            # "Итог с учетом скидок:" with the amount on the next line.
+            m_itog = _RU_ITOG_RE.search(low)
+            assert m_itog is not None
+            amount = _extract_amount_from_line(stripped[m_itog.start() :])
+            if amount is None and idx + 1 < len(lines):
+                nxt = lines[idx + 1].strip()
+                if re.fullmatch(r"=?\s*\d[\d ]*[.,]\d{2}", nxt):
+                    amount = _extract_amount_from_line(nxt)
+            if amount is not None:
+                data["total"] = amount
+                data["_total_marker"] = "итог"
         elif re.match(r"^(?:συνολο|συνοδο|γενικο συνολο)\b", low):
             amount = _extract_amount_from_line(stripped)
             if amount is not None:
@@ -3208,6 +4530,27 @@ def _extract_totals(
             if m:
                 data["total"] = _parse_decimal(m.group(1))
                 break
+
+    # Fallback: RU/KZ payment line "БЕЗНАЛИЧНЫМИ =18141.00" (amount may be on
+    # the next line) when no ИТОГ line was read.
+    if not data.get("total"):
+        paid: list[float] = []
+        for idx, line in enumerate(lines):
+            low = line.strip().lower()
+            if not re.match(r"^(?:безналичн\w*|наличными|оплата\s+картой)\b", low):
+                continue
+            amount = _extract_amount_from_line(line.strip())
+            if amount is None and idx + 1 < len(lines):
+                nxt = lines[idx + 1].strip()
+                if re.fullmatch(r"=?\s*\d[\d ]*[.,]\d{2}", nxt):
+                    amount = _extract_amount_from_line(nxt)
+            if amount:
+                paid.append(amount)
+        if paid:
+            data["total"] = round(sum(paid), 2)
+            data["_total_marker"] = "payment"
+
+    _repair_tax_summary_order(lines, data)
 
     # Extract declared item count: "Number of Items 25", "Number of Items: 13"
     # Also: "Total 2 48.45 0.00 48.45" (retailedge POS)
@@ -3223,6 +4566,178 @@ def _extract_totals(
         if m:
             data["declared_item_count"] = int(m.group(1))
             break
+
+
+_SUMMARY_VAT_LINE = re.compile(
+    r"(?:VAT|ΦΠΑ|НДС)\s*\d?\s*[:=]?\s*(\d{1,2}(?:[.,]\d{1,2})?)\s*%(.*)$",
+    re.IGNORECASE,
+)
+_SUMMARY_DISCOUNT = re.compile(
+    r"discount|rounding|round(?:ed)?\b|στρογγυλ|έκπτωση|εκπτωση|скидк|округл",
+    re.IGNORECASE,
+)
+_PAID_LINE = re.compile(
+    r"^\s*(?:paid|cash|card|visa|master\s*card|payment|tendered|credit)\b",
+    re.IGNORECASE,
+)
+_DECIMALS = re.compile(r"(?<![\d.,])-?\d+[.,]\d{2}(?!\d)")
+
+
+def _repair_tax_summary_order(lines: list[str], data: dict[str, Any]) -> None:
+    """Put subtotal, VAT and total back in order when the amount column shifted.
+
+    Apple Vision can read the right-hand amount column one row off, giving
+    "Subtotal 4.20 19.00 / VAT1 19.00% 3.53 / Total 0.67". The three values
+    are then reassigned, but only when the layout is unambiguous (one VAT
+    rate, no discount or rounding line, the printed amounts do not already
+    satisfy net + VAT = gross) and exactly one assignment satisfies both
+    net + VAT = gross and VAT = rate x net (to 0.02), and the total is not
+    what the payment line says ("Paid Cash 4.20") or is below the subtotal.
+    """
+    if data.get("discount") or any(_SUMMARY_DISCOUNT.search(ln) for ln in lines):
+        return
+    sub_i = vat_i = tot_i = None
+    rates: set[float] = set()
+    for idx, ln in enumerate(lines):
+        low = ln.strip().lower()
+        m = _SUMMARY_VAT_LINE.search(ln)
+        if m:
+            rate = _parse_decimal(m.group(1))
+            if rate is not None:
+                rates.add(rate)
+            vat_i = idx if vat_i is None else vat_i
+        elif re.match(r"(?:sub\s*-?\s*total)\b", low) and sub_i is None:
+            sub_i = idx
+        elif (
+            re.match(r"total\b", low) and "before" not in low and tot_i is None
+        ) and _DECIMALS.search(ln):
+            tot_i = idx
+    if sub_i is None or vat_i is None or tot_i is None or len(rates) != 1:
+        return
+    rate = next(iter(rates))
+    vat_m = _SUMMARY_VAT_LINE.search(lines[vat_i])
+    assert vat_m is not None
+    vat_amounts = [_parse_decimal(a) for a in _DECIMALS.findall(vat_m.group(2))]
+    sub_amounts = [_parse_decimal(a) for a in _DECIMALS.findall(lines[sub_i])]
+    tot_amounts = [_parse_decimal(a) for a in _DECIMALS.findall(lines[tot_i])]
+    # A trailing "VAT%" column value after the subtotal ("4.20 19.00")
+    if len(sub_amounts) >= 2 and sub_amounts[-1] == rate:
+        sub_amounts = sub_amounts[:-1]
+    if len(vat_amounts) != 1 or len(sub_amounts) < 1 or len(tot_amounts) < 1:
+        return
+    read = (sub_amounts[-1], vat_amounts[0], tot_amounts[-1])
+    if any(v is None for v in read):
+        return
+    a, b, c = read  # as printed: net, vat, gross
+    assert a is not None and b is not None and c is not None
+
+    def fits(net: float, vat: float, gross: float) -> bool:
+        return abs(net + vat - gross) <= 0.02 and abs(vat - rate * net / 100) <= 0.02
+
+    paid = [
+        _parse_decimal(x)
+        for ln in lines
+        if _PAID_LINE.match(ln)
+        for x in _DECIMALS.findall(ln)
+    ]
+    if abs(a + b - c) <= 0.02:  # the printed order already adds up
+        if data.get("subtotal") == rate:  # the VAT% column was read as subtotal
+            data["subtotal"] = a
+        return
+    if not (c < a or (paid and not any(p == c for p in paid))):
+        return
+    fixes = {
+        perm
+        for perm in {
+            (a, b, c),
+            (a, c, b),
+            (b, a, c),
+            (b, c, a),
+            (c, a, b),
+            (c, b, a),
+        }
+        if fits(*perm)
+    }
+    if len(fixes) != 1:
+        return
+    net, vat, gross = next(iter(fixes))
+    data["subtotal"], data["tax"], data["total"] = net, vat, gross
+
+
+# "Net 6.48 Tax 0.32 Gross 6.80": each amount follows its own label. In a
+# column table ("VAT 9.00% 60.09 5.41") the tax is the last amount instead.
+_LABELLED_AMOUNTS = re.compile(
+    r"\b(?:net|gross)\b\s*[:=]?\s*(?:EUR|€)?\s*-?\d+[.,]\d{2}", re.IGNORECASE
+)
+
+
+_NOT_THE_TAX = re.compile(
+    r"\b(?:of|after|before|incl\.?|excl\.?|including|excluding|w/o)\s*$",
+    re.IGNORECASE,
+)
+_RATE_TOKEN = re.compile(r"\s*\d{1,2}(?:[.,]\d{1,2})?\s*%")
+_AMOUNT_TOKEN = re.compile(
+    r"\s*[:=]?\s*(?:EUR|€)?\s*(-?\d+[.,]\d{2})(?![\d%])", re.IGNORECASE
+)
+
+
+def _labelled_tax_amount(line: str, marker: re.Pattern[str]) -> float | None:
+    """The tax amount after a tax label on a label-value line, or None.
+
+    Skips a label inside another one ("Net of Tax 6.48") and a rate after
+    the label ("Tax 5% 0.32", "Tax 5.00 0.32": a first amount of 30 or less
+    followed by a second one is a rate). Two other amounts in a row are
+    ambiguous: None, and the caller keeps its fallback.
+    """
+    for m in marker.finditer(line):
+        if m.start() and line[m.start() - 1].isalpha():
+            continue
+        if m.end() < len(line) and line[m.end()].isalpha():
+            continue  # "Taxable"
+        if _NOT_THE_TAX.search(line[: m.start()]):
+            continue
+        pos = m.end()
+        rate = _RATE_TOKEN.match(line, pos)
+        if rate:
+            pos = rate.end()
+        amounts: list[float] = []
+        while len(amounts) < 3:
+            a = _AMOUNT_TOKEN.match(line, pos)
+            if not a:
+                break
+            value = _parse_decimal(a.group(1))
+            if value is None:
+                break
+            amounts.append(value)
+            pos = a.end()
+        if len(amounts) == 1:
+            return amounts[0]
+        if len(amounts) == 2 and not rate and abs(amounts[0]) <= 30:
+            return amounts[1]
+        return None
+    return None
+
+
+_AMOUNT_ONLY_LINE = re.compile(
+    r"=?\s*-?\d+[.,]\d{2}\s*(?:руб\.?|₽|₸|тг\.?|RUB|KZT|EUR|€|TL|TRY|₺)?",
+    re.IGNORECASE,
+)
+
+
+def _amount_on_line_or_next(lines: list[str], idx: int) -> float | None:
+    """The amount on a label line, else the amount alone on the line after it."""
+    amount = _extract_amount_from_line(lines[idx].strip())
+    if amount is None and idx + 1 < len(lines):
+        nxt = lines[idx + 1].strip()
+        # Two amount-only lines in a row are a column of amounts that belong
+        # to a column of labels (labels first, amounts after): the first one
+        # is not this label's.
+        column = idx + 2 < len(lines) and bool(
+            _AMOUNT_ONLY_LINE.fullmatch(lines[idx + 2].strip())
+        )
+        if _AMOUNT_ONLY_LINE.fullmatch(nxt) and not column:
+            amount = _extract_amount_from_line(nxt)
+    return amount
 
 
 def _extract_amount_from_line(line: str) -> float | None:
@@ -3295,9 +4810,13 @@ def _parse_invoice(raw_text: str, hints: ParserHints | None = None) -> ParseResu
 
     # Pass 10: Totals → rename to invoice schema
     _extract_totals(lines, data, hints=hints)
+    if apply_us_receipt(raw_text, lines, data):
+        items = data["line_items"]
+        item_count = len(items)
     if "total" in data:
         data["amount"] = data.pop("total")
     fc["amount"] = 1.0 if data.get("amount") else 0.2
+    fc["line_items"] = _line_items_confidence(items, data)
 
     # Fields parser can't fill
     fc["name_en"] = 0.0
@@ -3410,7 +4929,16 @@ def _extract_due_date(raw_text: str, data: dict[str, Any]) -> None:
         m = pat.search(raw_text)
         if m:
             date_str = m.group(1)
-            parsed = _parse_date(date_str)
+            numeric = re.fullmatch(r"(\d{1,2})[/.](\d{1,2})[/.](\d{4})", date_str)
+            if numeric:
+                parsed = _numeric_date(
+                    numeric.group(1),
+                    numeric.group(2),
+                    numeric.group(3),
+                    is_us_text(raw_text),
+                )
+            else:
+                parsed = _parse_date(date_str)
             if parsed:
                 data["due_date"] = parsed.isoformat()
             return
@@ -3440,6 +4968,59 @@ def _extract_po_number(raw_text: str, data: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+_SLIP_TOTAL_LABEL = re.compile(
+    r"^\s*(?:[^\W\d_]+/)?(?:total(?:\s+amount)?|σύνολο|συνολο|итого)\b", re.IGNORECASE
+)
+_SLIP_AMOUNT_LABEL = re.compile(
+    r"^\s*(?:(?:purchase|sale|final)\s+)?(?:[^\W\d_]+/)?"
+    r"(?:amount|amt|ποσο|ποσον|ποσό|сумма|tutar|i[sş]lem\s+tutar[ıi])\b",
+    re.IGNORECASE,
+)
+_SLIP_TIP_LABEL = re.compile(
+    r"^\s*(?:[^\W\d_]+/)?(?:tip|gratuity|φιλοδώρημα|φιλοδωρημα|чаевые|bah[sş]i[sş])\b",
+    re.IGNORECASE,
+)
+
+
+def _slip_total(lines: list[str]) -> float | None:
+    """The amount paid on a card slip: the total line, else amount plus tip.
+
+    Labels follow the slip's language ("ΣΥΝΟΛΟ/TOTAL", "ΠΟΣΟ/AMT", "Сумма
+    (Руб)", "TUTAR"); the amount may be alone on the next line.
+    """
+    for idx, line in enumerate(lines):
+        low = line.strip().lower()
+        if "total amount" in low or (
+            (low.startswith("total") or _SLIP_TOTAL_LABEL.match(low))
+            and "tip" not in low
+        ):
+            amount = _amount_on_line_or_next(lines, idx)
+            if amount is not None:
+                return amount
+    amount = tip = None
+    for idx, line in enumerate(lines):
+        if amount is None and _SLIP_AMOUNT_LABEL.match(line):
+            amount = _amount_on_line_or_next(lines, idx)
+        elif tip is None and _SLIP_TIP_LABEL.match(line):
+            tip = _amount_on_line_or_next(lines, idx)
+    if amount is not None:
+        return round(amount + tip, 2) if tip else amount
+    # Fallback: bare "amount" anywhere in the line
+    for line in lines:
+        low = line.strip().lower()
+        if "amount" in low and "tip" not in low:
+            found = _extract_amount_from_line(line.strip())
+            if found is not None:
+                return found
+    return None
+
+
+_CARD_BLOCK_ADDRESS = re.compile(
+    r"\*{3,}\s*\d{4}|\bAUTH\b|\bVISA\b|\bMASTERCARD\b|\bAMEX\b|\bAPPROVAL\b",
+    re.IGNORECASE,
+)
+
+
 def _parse_payment_confirmation(raw_text: str) -> ParseResult:
     """Parse payment confirmation / card slip."""
     lines = raw_text.split("\n")
@@ -3449,6 +5030,9 @@ def _parse_payment_confirmation(raw_text: str) -> ParseResult:
 
     # Vendor — skip JCC header noise
     _extract_header(lines, data, old_gaps)
+    # A slip with no printed address: the card block is not one.
+    if _CARD_BLOCK_ADDRESS.search(str(data.get("vendor_address") or "")):
+        data.pop("vendor_address", None)
 
     # Bank transaction confirmations: vendor from payee/beneficiary field.
     # _extract_header() may pick a document title (e.g. "PAYMENT ORDER",
@@ -3500,26 +5084,11 @@ def _parse_payment_confirmation(raw_text: str) -> ParseResult:
     _extract_currency(raw_text, data)
     fc["currency"] = 0.8 if data.get("currency") else 0.0
 
-    # Amount — prefer "Total Amount" over bare "Amount" (handles tips)
-    # First pass: look for "total amount" or "total" lines
-    for line in lines:
-        stripped = line.strip()
-        low = stripped.lower()
-        if "total amount" in low or (low.startswith("total") and "tip" not in low):
-            amount = _extract_amount_from_line(stripped)
-            if amount is not None:
-                data["total"] = amount
-                break
-    # Fallback: bare "amount" if no total found
-    if not data.get("total"):
-        for line in lines:
-            stripped = line.strip()
-            low = stripped.lower()
-            if "amount" in low and "tip" not in low:
-                amount = _extract_amount_from_line(stripped)
-                if amount is not None:
-                    data["total"] = amount
-                    break
+    # Amount — prefer a total line over the bare amount; with no total line a
+    # printed tip is added to the amount (handles tips)
+    total = _slip_total(lines)
+    if total is not None:
+        data["total"] = total
 
     fc["total"] = 1.0 if data.get("total") else 0.0
     fc["language"] = 0.0

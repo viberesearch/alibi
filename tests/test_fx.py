@@ -120,6 +120,28 @@ class _FakeClient:
         return _FakeResp(self._content)
 
 
+class TestFetchFrankfurter:
+    def test_unsupported_currency_is_an_info_line_not_a_traceback(self, caplog):
+        import httpx
+
+        from alibi.services.fx import _fetch_frankfurter
+
+        req = httpx.Request("GET", "https://api.frankfurter.dev/v1/2026-11-24")
+        resp = httpx.Response(404, request=req)
+
+        class _Client(_FakeClient):
+            def get(self, *a, **k):
+                return resp
+
+        with (
+            patch("alibi.services.fx.httpx.Client", return_value=_Client(b"")),
+            caplog.at_level("INFO", logger="alibi.services.fx"),
+        ):
+            assert _fetch_frankfurter("RUB", "2026-11-24") is None
+        assert [r.levelname for r in caplog.records] == ["INFO"]
+        assert not any(r.exc_info for r in caplog.records)
+
+
 class TestFetchCbr:
     def _patch(self, content: bytes):
         return patch(

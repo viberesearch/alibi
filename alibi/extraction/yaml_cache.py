@@ -15,7 +15,12 @@ Outputs all expected fields per document type with empty values for
 unextracted fields, making the file a self-documenting template.
 """
 
+import glob as _glob
 import logging
+import os
+import re
+import shutil
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -365,6 +370,27 @@ def read_yaml_cache(
         return None
 
 
+# Line-item keys only alibi/services/confirmed_fields.py may write: a
+# `confirmed` list makes ingest stamp the item user_confirmed, so a model's
+# output (or text on the photographed receipt) must never carry one in.
+OWNER_ONLY_ITEM_KEYS = ("confirmed", "reconciled_from")
+
+
+def drop_owner_only_keys(items: Any) -> None:
+    """Remove ``OWNER_ONLY_ITEM_KEYS`` from extracted line items, in place.
+
+    In place, so the data ingested right after the YAML is written matches it.
+    """
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        for key in OWNER_ONLY_ITEM_KEYS:
+            if item.pop(key, None) is not None:
+                logger.warning(
+                    "Dropped %r from extracted item %r", key, item.get("name")
+                )
+
+
 def write_yaml_cache(
     source_path: Path,
     extracted_data: dict[str, Any],
@@ -381,6 +407,8 @@ def write_yaml_cache(
     perceptual_hash: str | None = None,
     needs_review: bool = False,
     user_id: str = "system",
+    ocr_route: str | None = None,
+    ocr_cross_check: str | None = None,
 ) -> Path | None:
     """Write extraction data as .alibi.yaml.
 
@@ -396,7 +424,14 @@ def write_yaml_cache(
         extracted_data: Raw LLM extraction output
         document_type: Detected document type string
         is_group: True if source_path is a folder (document group)
-        ocr_model: OCR model name
+        ocr_model: Engine or model that produced the kept OCR text (glm-ocr,
+            apple-vision, or the fallback model)
+        ocr_route: How the image was read (primary, apple_vision,
+            fallback_crop_tiled, ...); optional, absent in older files
+        ocr_cross_check: "agree" / "disagree" / "partial" when a second OCR
+            reading was compared on the total ("partial": the totals agree but
+            the kept reading lacks header fields the other one has); optional,
+            absent in older files
         structure_model: Structure model name
         confidence: Verification confidence score (0-1)
         ocr_text: Raw OCR text
@@ -414,6 +449,16 @@ def write_yaml_cache(
     yaml_path = get_yaml_path(
         source_path, is_group, user_id=user_id, doc_type=document_type
     )
+    # Another document's YAML at this stem path (same file name, other photo):
+    # write ours beside it as <stem>.<hash8>.alibi.yaml instead of overwriting.
+    if file_hash and yaml_path.exists():
+        existing = read_yaml_meta(yaml_path)
+        if (
+            existing is not None
+            and yaml_belongs_to(existing, source_path, file_hash) is False
+        ):
+            stem = yaml_path.name[: -len(YAML_SUFFIX)]
+            yaml_path = yaml_path.with_name(f"{stem}.{file_hash[:8]}{YAML_SUFFIX}")
 
     # Build YAML-friendly output
     output: dict[str, Any] = {
@@ -433,6 +478,10 @@ def write_yaml_cache(
         output["_meta"]["perceptual_hash"] = perceptual_hash
     if ocr_model:
         output["_meta"]["ocr_model"] = ocr_model
+    if ocr_route:
+        output["_meta"]["ocr_route"] = ocr_route
+    if ocr_cross_check:
+        output["_meta"]["ocr_cross_check"] = ocr_cross_check
     if structure_model:
         output["_meta"]["structure_model"] = structure_model
     if confidence is not None:
@@ -476,6 +525,10 @@ def write_yaml_cache(
     # Write line items / transactions with complete field templates
     items_key = "transactions" if document_type == "statement" else "line_items"
     raw_items = extracted_data.get(items_key) or extracted_data.get("line_items") or []
+    for list_key in ("line_items", "items", "transactions"):
+        drop_owner_only_keys(
+            extracted_data.get(list_key)
+        )  # every list the parser reads
 
     if item_template is not None:
         complete_items = []
@@ -648,20 +701,171 @@ def read_yaml_direct(
         return None
 
 
+def read_yaml_meta(yaml_path: Path) -> dict[str, Any] | None:
+    """Return the ``_meta`` block of a YAML file ({} if absent), None if unreadable."""
+    try:
+        data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    meta = data.get("_meta")
+    return meta if isinstance(meta, dict) else {}
+
+
+def rewrite_yaml_file_hash(yaml_path: Path, old_hash: str, new_hash: str) -> bool:
+    """Replace ``_meta.file_hash`` ``old_hash`` with ``new_hash`` in a YAML.
+
+    Used when the source file changed after its YAML was written: the
+    document now records the new hash, and the YAML must too, or the
+    hash-first ownership check (``yaml_belongs_to``) disowns it and later
+    edits are ignored. See ``rewrite_yaml_meta_value``.
+    """
+    return rewrite_yaml_meta_value(yaml_path, "file_hash", old_hash, new_hash)
+
+
+def rewrite_yaml_meta_values(
+    yaml_path: Path, values: dict[str, str]
+) -> dict[str, str] | None:
+    """Set several ``_meta`` string keys of a YAML that are present and differ.
+
+    Only keys the YAML already records are changed (a key that is absent stays
+    absent). Returns the values that were replaced, ``{}`` when nothing
+    differed, or None when a write failed (the keys written before it are put
+    back). Passing the returned dict undoes the change.
+    """
+    meta = read_yaml_meta(yaml_path)
+    if meta is None:
+        return None
+    replaced: dict[str, str] = {}
+    for key, new in values.items():
+        old = meta.get(key)
+        if not isinstance(old, str) or old == new:
+            continue
+        if not rewrite_yaml_meta_value(yaml_path, key, old, new):
+            if replaced:
+                rewrite_yaml_meta_values(yaml_path, replaced)
+            return None
+        replaced[key] = old
+    return replaced
+
+
+def rewrite_yaml_meta_value(
+    yaml_path: Path, key: str, old: str, new: str, *, in_place_only: bool = False
+) -> bool:
+    """Replace ``_meta.<key>`` ``old`` with ``new`` in a YAML.
+
+    The value text is replaced in place, so the owner's formatting, comments
+    and line endings stay; the file is rewritten whole only when the old
+    value does not appear exactly once (with ``in_place_only``, it is then
+    left alone and False returned). The new content is written to a
+    temporary file and renamed over the YAML, so a crash never leaves it half
+    written. Returns True when written.
+    """
+    try:
+        text = yaml_path.read_bytes().decode("utf-8")
+        data = yaml.safe_load(text)
+    except Exception as e:
+        logger.warning(f"Cannot read {yaml_path} to update _meta.{key}: {e}")
+        return False
+    meta = data.get("_meta") if isinstance(data, dict) else None
+    if not isinstance(meta, dict) or meta.get(key) != old:
+        return False
+    new_text: str | None = None
+    # A value written bare can read back as a number ("6860696969696969");
+    # then it is written quoted.
+    for written in (new, f"'{new}'") if text.count(old) == 1 else ():
+        candidate = text.replace(old, written)
+        try:
+            parsed = yaml.safe_load(candidate)
+        except yaml.YAMLError:
+            parsed = None
+        if isinstance(parsed, dict) and (parsed.get("_meta") or {}).get(key) == new:
+            new_text = candidate
+            break
+    if new_text is None and in_place_only:
+        return False
+    if new_text is None:
+        meta[key] = new
+        new_text = yaml.dump(
+            data,
+            default_flow_style=False,
+            allow_unicode=True,
+            sort_keys=False,
+            width=120,
+        )
+        if "\r\n" in text:
+            new_text = new_text.replace("\n", "\r\n")
+    target = yaml_path.resolve()  # a symlinked YAML keeps its link
+    tmp: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+        )
+        tmp = Path(tmp_name)
+        with os.fdopen(fd, "wb") as f:
+            f.write(new_text.encode("utf-8"))
+        shutil.copymode(target, tmp)
+        os.replace(tmp, target)
+    except OSError as e:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        logger.warning(f"Cannot write {yaml_path} to update _meta.{key}: {e}")
+        return False
+    logger.info(f"Updated _meta.{key} in {yaml_path}")
+    return True
+
+
+def yaml_belongs_to(
+    meta: dict[str, Any], source_path: Path, file_hash: str | None
+) -> bool | None:
+    """Whether a YAML's ``_meta`` identifies it as the YAML of this document.
+
+    YAMLs are named by file stem, which other documents can share. The content
+    hash decides when both sides have one: a moved original keeps its hash, and
+    a new file reusing an old name does not. Otherwise the recorded source path
+    decides. None when the YAML records neither (cannot tell).
+    """
+    recorded_hash = meta.get("file_hash")
+    if file_hash and recorded_hash:
+        return bool(recorded_hash == file_hash)
+    recorded = meta.get("source_path") or meta.get("source")
+    if recorded:
+        return str(recorded) in {str(source_path), str(source_path.resolve())}
+    return None
+
+
+def _stem_candidates(root: Path, stem: str) -> list[Path]:
+    """``<stem>.alibi.yaml`` and the hash-suffixed ``<stem>.<hash8>.alibi.yaml``."""
+    found = set(root.rglob(f"{_glob.escape(stem)}{YAML_SUFFIX}"))
+    found |= {
+        p
+        for p in root.rglob(f"{_glob.escape(stem)}.*{YAML_SUFFIX}")
+        if re.fullmatch(r"[0-9a-f]{8}", p.name[len(stem) + 1 : -len(YAML_SUFFIX)])
+    }
+    return sorted(found)
+
+
 def find_yaml_in_store(
     source_path: Path,
     is_group: bool = False,
     *,
     user_id: str | None = "system",
+    file_hash: str | None = None,
 ) -> Path | None:
-    """Search the yaml_store for a YAML matching source_path stem.
+    """Search the yaml_store for this document's YAML by file stem.
 
     Searches across all doc_type subdirectories under the user_id, or across
     the entire store when user_id is None (owner unknown, e.g. re-ingesting a
     document that was uploaded under a real user rather than "system").
     Use when the doc_type is unknown (e.g., before extraction determines it).
 
-    Returns the first match, or None.
+    Other documents can share the stem (``IMG_1191.jpeg`` from two folders), so
+    a match must belong to this document (``yaml_belongs_to``). A source-path
+    match wins over a hash-only match, then the newest file. A YAML recording
+    no identity is accepted only when it is the sole candidate.
+
+    Returns the matching YAML path, or None.
     """
     store = _get_yaml_store_root()
     if store is None:
@@ -670,9 +874,24 @@ def find_yaml_in_store(
     search_root = store if user_id is None else store / user_id
     if not search_root.exists():
         return None
-    target = f"{stem}{YAML_SUFFIX}"
-    for match in search_root.rglob(target):
-        return match
+    candidates = _stem_candidates(search_root, stem)
+    owned: list[tuple[bool, float, Path]] = []
+    unverifiable: list[Path] = []
+    paths = {str(source_path), str(source_path.resolve())}
+    for cand in candidates:
+        meta = read_yaml_meta(cand)
+        if meta is None:
+            continue
+        belongs = yaml_belongs_to(meta, source_path, file_hash)
+        if belongs:
+            same_path = str(meta.get("source_path") or meta.get("source")) in paths
+            owned.append((same_path, cand.stat().st_mtime, cand))
+        elif belongs is None:
+            unverifiable.append(cand)
+    if owned:
+        return max(owned, key=lambda t: (t[0], t[1]))[2]
+    if len(candidates) == 1 and unverifiable:
+        return unverifiable[0]
     return None
 
 

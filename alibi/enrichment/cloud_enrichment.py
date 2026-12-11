@@ -436,10 +436,11 @@ def enrich_pending_by_cloud(
 
     rows = db.fetchall(
         "SELECT fi.id, fi.name, fi.barcode "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "WHERE (fi.brand IS NULL OR fi.brand = '') "
         "AND (fi.category IS NULL OR fi.category = '') "
         "AND fi.name IS NOT NULL AND fi.name != '' "
+        "AND COALESCE(fi.enrichment_source, '') != 'user_confirmed' "
         "LIMIT ?",
         (limit,),
     )
@@ -501,7 +502,7 @@ def refine_categories_by_cloud(
 
     rows = db.fetchall(
         "SELECT fi.id, fi.name, fi.barcode, fi.category, fi.brand "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "WHERE fi.enrichment_source = 'llm_inference' "
         "AND fi.category IS NOT NULL AND fi.category != '' "
         "LIMIT ?",

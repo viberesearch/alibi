@@ -67,7 +67,8 @@ def add_member(
 
     Args:
         identity_id: The identity to add to.
-        member_type: One of: name, normalized_name, registration, vendor_key, barcode.
+        member_type: One of: name, normalized_name, legal_name, vat_number,
+            tax_id, vendor_key, barcode.
         value: The member value.
         source: 'user' (manual) or 'auto' (system-learned).
 

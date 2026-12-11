@@ -384,6 +384,9 @@ class Fact(TimestampedModel):
     event_time: Optional[str] = None  # Transaction time HH:MM:SS (if printed)
     payments: Optional[list[dict[str, Any]]] = None
     status: FactStatus = FactStatus.CONFIRMED
+    # A document of the cloud is marked ``items_unreliable`` in its YAML: the
+    # item names are OCR hallucinations. Kept, but out of item-level analytics.
+    items_unreliable: bool = False
 
 
 class FactItem(TimestampedModel):
@@ -410,3 +413,7 @@ class FactItem(TimestampedModel):
     enrichment_source: Optional[str] = None
     enrichment_confidence: Optional[float] = None
     product_variant: Optional[str] = None
+    category_path: Optional[str] = None
+    # Fields a person confirmed in the YAML (``confirmed`` on the line item).
+    # Not a column: it decides which confirmed values store_fact writes.
+    confirmed_fields: list[str] = Field(default_factory=list, exclude=True)

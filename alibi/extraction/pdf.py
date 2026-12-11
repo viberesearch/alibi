@@ -18,6 +18,7 @@ import pdfplumber
 from alibi.config import get_config
 from alibi.extraction.prompts import get_text_structure_prompt
 from alibi.extraction.templates import ParserHints
+from alibi.extraction.text_parser import finalize_time
 from alibi.extraction.vision import VisionExtractionError, extract_json_from_response
 
 logger = logging.getLogger(__name__)
@@ -164,7 +165,7 @@ def extract_from_pdf(
 
     # If we have reasonable text content, try parser-first path
     if text.strip() and len(text) >= 100:
-        return _extract_pdf_with_parser(
+        result = _extract_pdf_with_parser(
             pdf_path,
             text,
             tables,
@@ -174,8 +175,11 @@ def extract_from_pdf(
             country=country,
             hints=hints,
         )
+        finalize_time(result, result.get("raw_text") or text)
+        return result
 
-    # Fall back to vision-based extraction (image-only PDFs)
+    # Fall back to vision-based extraction (image-only PDFs); it applies
+    # finalize_time to its own result.
     if use_vision_fallback:
         logger.debug(f"Falling back to vision extraction for {pdf_path}")
         return extract_pdf_via_vision(
@@ -454,6 +458,60 @@ def extract_pdf_via_vision(
 ) -> dict[str, Any]:
     """Extract data from PDF by converting pages to images, OCRing, and structuring.
 
+    Pages are read like photos: Apple Vision next to glm-ocr where the host
+    has it. The result records one OCR engine and route per page
+    (``_ocr_model`` / ``_ocr_route``, as for multi-image documents) and the
+    total is cross-checked against the other reading when every page has one.
+    See :func:`_extract_pdf_via_vision` for the stages.
+    """
+    page_provs: list[dict[str, Any]] = []
+    extracted = _extract_pdf_via_vision(
+        pdf_path, doc_type, skip_llm_threshold, country, hints, page_provs
+    )
+    _apply_page_provenance(extracted, page_provs, doc_type)
+    finalize_time(extracted, extracted.get("raw_text"))
+    return extracted
+
+
+def _apply_page_provenance(
+    extracted: dict[str, Any], page_provs: list[dict[str, Any]], doc_type: str | None
+) -> None:
+    """Record per-page OCR engines/routes and cross-check the total.
+
+    The other reading is checked only when every OCR'd page has one: a page
+    without it (Vision not run or not usable) would leave the other text
+    without that page's amounts, and a total found on another page would
+    read as a disagreement.
+    """
+    engines = [p["model"] for p in page_provs if p.get("model")]
+    routes = [p["route"] for p in page_provs if p.get("route")]
+    if engines:
+        extracted["_ocr_model"] = "+".join(dict.fromkeys(engines))
+    if routes:
+        extracted["_ocr_route"] = "+".join(dict.fromkeys(routes))
+    others = [p.get("other_text") or "" for p in page_provs]
+    if not page_provs or not all(o.strip() for o in others):
+        return
+    from alibi.extraction.vision import apply_total_cross_check
+
+    other_text = "\n\n".join(f"--- PAGE {i + 1} ---\n{o}" for i, o in enumerate(others))
+    apply_total_cross_check(
+        extracted, other_text, extracted.get("document_type") or doc_type or "invoice"
+    )
+
+
+def _extract_pdf_via_vision(
+    pdf_path: Path,
+    doc_type: str | None,
+    skip_llm_threshold: float | None,
+    country: str | None,
+    hints: ParserHints | None,
+    page_provs: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Body of :func:`extract_pdf_via_vision`.
+
+    Appends the OCR provenance of each page that was read to ``page_provs``.
+
     Uses the three-stage pipeline matching the image extraction path:
     1. OCR each page image separately (with retry/fallback)
     2. Heuristic parser on combined text (deterministic, instant)
@@ -505,9 +563,14 @@ def extract_pdf_via_vision(
                 try:
                     from alibi.config import get_config
 
+                    prov: dict[str, Any] = {}
                     text, was_enhanced = ocr_image_with_retry(
-                        tmp_path, timeout=get_config().ocr_timeout, country=country
+                        tmp_path,
+                        timeout=get_config().ocr_timeout,
+                        country=country,
+                        provenance=prov,
                     )
+                    page_provs.append(prov)
                     page_texts.append(f"--- PAGE {i + 1} ---\n{text}")
                     logger.debug(
                         f"PDF OCR page {i + 1}: {len(text)} chars"

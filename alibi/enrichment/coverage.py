@@ -158,14 +158,14 @@ def coverage_report(
             f"SUM(CASE WHEN {answered_sql} THEN 1 ELSE 0 END) AS answered_null, "
             f"SUM(CASE WHEN {pending_sql} THEN 1 ELSE 0 END) AS pending, "
             f"COUNT(*) AS eligible "
-            f"FROM fact_items WHERE {base}",
+            f"FROM reliable_fact_items WHERE {base}",
             (*answered_params, *pending_params),
         )
         # An aggregate SELECT with COUNT(*) always yields exactly one row.
         assert row is not None
 
         straggler_rows = db.fetchall(
-            f"SELECT name FROM fact_items "  # noqa: S608
+            f"SELECT name FROM reliable_fact_items "  # noqa: S608
             f"WHERE {base} AND ({pending_sql}) "
             f"ORDER BY id LIMIT ?",
             (*pending_params, straggler_limit),
@@ -199,7 +199,7 @@ def item_coverage_report(
         "SELECT f.id, f.vendor, f.event_date, f.total_amount AS total, "
         "COUNT(fi.id) AS n_items, "
         "COALESCE(SUM(fi.total_price), 0) AS item_sum "
-        "FROM facts f LEFT JOIN fact_items fi ON fi.fact_id = f.id "
+        "FROM facts f LEFT JOIN reliable_fact_items fi ON fi.fact_id = f.id "
         "WHERE f.fact_type = 'purchase' "
         "AND f.total_amount IS NOT NULL AND f.total_amount > 0 "
         "GROUP BY f.id"

@@ -88,7 +88,7 @@ class EnrichmentSubscriber:
 
             # Phase 1: enrich items WITH barcodes via OFF
             barcode_rows = db.fetchall(
-                "SELECT fi.id, fi.barcode FROM fact_items fi "
+                "SELECT fi.id, fi.barcode FROM reliable_fact_items fi "
                 "JOIN facts f ON fi.fact_id = f.id "
                 "JOIN clouds c ON f.cloud_id = c.id "
                 "JOIN cloud_bundles cb ON c.id = cb.cloud_id "
@@ -109,7 +109,7 @@ class EnrichmentSubscriber:
             # Phase 2: enrich items WITHOUT barcodes via name matching
             name_rows = db.fetchall(
                 "SELECT fi.id, fi.name, f.vendor_key "
-                "FROM fact_items fi "
+                "FROM reliable_fact_items fi "
                 "JOIN facts f ON fi.fact_id = f.id "
                 "JOIN clouds c ON f.cloud_id = c.id "
                 "JOIN cloud_bundles cb ON c.id = cb.cloud_id "
@@ -169,7 +169,7 @@ class EnrichmentSubscriber:
 
         still_pending = db.fetchall(
             "SELECT fi.id, fi.name, fi.barcode "
-            "FROM fact_items fi "
+            "FROM reliable_fact_items fi "
             "JOIN facts f ON fi.fact_id = f.id "
             "JOIN clouds c ON f.cloud_id = c.id "
             "JOIN cloud_bundles cb ON c.id = cb.cloud_id "

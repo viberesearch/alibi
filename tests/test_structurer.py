@@ -201,6 +201,64 @@ class TestPromptConstruction:
         assert "invoice" in prompt.lower()
 
 
+class TestEmptySchemaOutput:
+    """An empty object from schema-constrained decoding is retried without it."""
+
+    _RECEIPT = {"vendor": "Test Shop", "total": 3.0, "line_items": []}
+
+    @patch("alibi.extraction.structurer._call_ollama_text")
+    def test_empty_object_retried_unconstrained(self, mock_call):
+        mock_call.side_effect = [
+            {"response": "{}"},
+            {"response": json.dumps(self._RECEIPT)},
+        ]
+        result = structure_ocr_text(
+            "Test Shop\nMilk 3.00\nTOTAL 3.00",
+            doc_type="receipt",
+            model="gemma4:12b-mlx",
+            ollama_url="http://test:11434",
+        )
+        assert result["vendor"] == "Test Shop"
+        assert mock_call.call_count == 2
+        assert mock_call.call_args_list[0].kwargs["response_format"] is not None
+        assert mock_call.call_args_list[1].kwargs["response_format"] is None
+
+    @patch("alibi.extraction.structurer._call_ollama_text")
+    def test_non_empty_result_not_retried(self, mock_call):
+        mock_call.return_value = {"response": json.dumps(self._RECEIPT)}
+        structure_ocr_text(
+            "text", doc_type="receipt", model="m", ollama_url="http://test:11434"
+        )
+        assert mock_call.call_count == 1
+
+    @patch("alibi.extraction.structurer._call_ollama_text")
+    def test_caller_schema_not_retried(self, mock_call):
+        mock_call.return_value = {"response": "{}"}
+        result = structure_ocr_text(
+            "text",
+            model="m",
+            ollama_url="http://test:11434",
+            emphasis_prompt="list items",
+            response_format={"type": "object", "properties": {}},
+        )
+        assert result == {}
+        assert mock_call.call_count == 1
+
+    @patch("alibi.extraction.structurer.get_config")
+    @patch("alibi.extraction.structurer._call_ollama_text")
+    def test_no_retry_when_structured_output_disabled(self, mock_call, mock_cfg):
+        mock_cfg.return_value.ollama_structured_output = False
+        mock_cfg.return_value.gemini_extraction_enabled = False
+        mock_cfg.return_value.ollama_num_predict_escalated = 0
+        mock_cfg.return_value.ollama_num_predict = 0
+        mock_call.return_value = {"response": "{}"}
+        structure_ocr_text(
+            "text", doc_type="receipt", model="m", ollama_url="http://test:11434"
+        )
+        assert mock_call.call_count == 1
+        assert mock_call.call_args.kwargs["response_format"] is None
+
+
 class TestQwen4ThinkingDisabled:
     """qwen4 is a hybrid reasoning model: structuring must send think=false."""
 
@@ -217,3 +275,25 @@ class TestQwen4ThinkingDisabled:
         _call_ollama_text("http://test:11434", "qwen4:35b-a3b", "prompt", 10.0)
         body = client.post.call_args.kwargs["json"]
         assert body["think"] is False
+
+
+class TestReplyLogging:
+    @patch("alibi.extraction.structurer._call_ollama_text")
+    def test_reply_is_logged_at_debug_and_truncated(self, mock_call, caplog):
+        import logging
+
+        payload = json.dumps({"vendor": "X", "note": "n" * 6000})
+        mock_call.return_value = {"response": payload}
+        with caplog.at_level(logging.DEBUG, logger="alibi.extraction.structurer"):
+            structure_ocr_text(
+                "X\nTotal 1.00",
+                doc_type="receipt",
+                model="m",
+                ollama_url="http://test:11434",
+            )
+        logged = [
+            r.getMessage() for r in caplog.records if "LLM reply" in r.getMessage()
+        ]
+        assert len(logged) == 1
+        assert logged[0].startswith("LLM reply model=m chars=")
+        assert payload[:4000] in logged[0] and payload[:4001] not in logged[0]

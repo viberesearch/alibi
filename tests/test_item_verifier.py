@@ -89,6 +89,58 @@ class TestFixEmbeddedWeight:
         assert item["total_price"] == "2.68"  # 0.765 * 3.50
         assert result.items_corrected == 1
 
+    def test_printed_line_sum_below_qty_price_is_a_discount(self):
+        """'SMETANA 1.000 2.28 1.37': the charged 1.37 stays, 0.91 is the discount."""
+        item = {
+            "name": "SMETANA 15 perc FAT 1.000 2.28",
+            "quantity": 1,
+            "unit_price": 1.37,
+            "total_price": 1.37,
+        }
+        result = ItemVerificationResult()
+        assert _fix_embedded_weight(item, 0, result) is True
+        assert item["name"] == "SMETANA 15 perc FAT"
+        assert item["unit_price"] == "2.28"
+        assert item["total_price"] == "1.37"
+        assert item["discount_amount"] == "0.91"
+
+    def test_printed_sum_below_half_is_a_misread_not_a_discount(self):
+        """'BANANAS 1.234 1.99' printed 0.46 (lost '2'): recomputed to 2.46."""
+        item = {
+            "name": "BANANAS 1.234 1.99",
+            "quantity": 1,
+            "unit_price": 0.46,
+            "total_price": 0.46,
+        }
+        _fix_embedded_weight(item, 0, ItemVerificationResult())
+        assert item["total_price"] == "2.46"
+        assert "discount_amount" not in item
+
+    def test_printed_line_sum_above_qty_price_is_recomputed(self):
+        """A printed sum above qty * price is not a discount: computed as before."""
+        item = {
+            "name": "AVOCADO HASS 0.765 3.50",
+            "quantity": "1",
+            "unit_price": "9.99",
+            "total_price": "9.99",
+        }
+        result = ItemVerificationResult()
+        _fix_embedded_weight(item, 0, result)
+        assert item["total_price"] == "2.68"
+        assert "discount_amount" not in item
+
+    def test_discounted_line_passes_math_check(self):
+        item = {
+            "name": "SMETANA 15 perc FAT",
+            "quantity": "1.000",
+            "unit_price": "2.28",
+            "total_price": "1.37",
+            "discount_amount": "0.91",
+        }
+        result = ItemVerificationResult()
+        _validate_item_math(item, 0, result)
+        assert result.flags == []
+
     def test_hash_separator_pattern(self):
         """Pattern 2: NAME 1.535 # 13.99 each"""
         item = {
@@ -211,6 +263,150 @@ class TestFixLeadingQuantity:
         result = ItemVerificationResult()
         fixed = _fix_leading_quantity(item, 0, result)
         assert fixed is False
+
+
+class TestFixSizesAsQuantity:
+    """A package size copied into the quantity ('Choco Bar 120GR' -> qty 120)."""
+
+    @staticmethod
+    def _item(qty, unit_price, total_price, unit_raw="gr", size=None, name="Choco"):
+        return {
+            "name": name,
+            "quantity": qty,
+            "unit_raw": unit_raw,
+            "unit_quantity": qty if size is None else size,
+            "unit_price": unit_price,
+            "total_price": total_price,
+        }
+
+    @staticmethod
+    def _bag(price=1.0):
+        return {"name": "Bag", "quantity": 1, "unit_price": price, "total_price": price}
+
+    @pytest.mark.parametrize(
+        "unit_price, total_price",
+        [(2.40, 288.0), (2.40, 2.40), (0.02, 2.40)],
+        ids=["total_multiplied", "prices_right", "unit_price_rounded"],
+    )
+    def test_size_taken_as_quantity(self, unit_price, total_price):
+        data = {
+            "total": 3.40,
+            "line_items": [self._item(120, unit_price, total_price), self._bag()],
+        }
+        result = verify_items(data)
+        item = data["line_items"][0]
+        assert (item["quantity"], item["unit_quantity"]) == (1, 120)
+        assert (item["unit_price"], item["total_price"]) == (2.40, 2.40)
+        assert result.items_corrected == 1 and not result.flags
+
+    def test_two_items_resolved_together(self):
+        data = {
+            "total": 7.35,
+            "line_items": [
+                self._item(120, 3.35, 402.0),
+                self._item(150, 2.0, 300.0, name="Chips"),
+                self._bag(2.0),
+            ],
+        }
+        verify_items(data)
+        got = [(i["quantity"], i["total_price"]) for i in data["line_items"]]
+        assert got == [(1, 3.35), (1, 2.0), (1, 2.0)]
+
+    def test_garbage_row_after_the_item_is_not_counted(self):
+        garbage = {"name": "1", "quantity": 1, "unit_price": 0.5, "total_price": 0.5}
+        data = {
+            "total": 5.35,
+            "line_items": [self._item(120, 3.35, 402.0), self._bag(2.0), garbage],
+        }
+        verify_items(data)
+        assert data["line_items"][0]["total_price"] == 3.35
+
+    @pytest.mark.parametrize(
+        "total",
+        [None, 50.0, float("nan"), "NaN"],
+        ids=["no_total", "nothing_adds_up", "nan", "nan_string"],
+    )
+    def test_ambiguous_prices_left_alone(self, total):
+        data = {"total": total, "line_items": [self._item(120, 2.40, 288.0)]}
+        verify_items(data)
+        assert data["line_items"][0]["quantity"] == 120
+
+    def test_size_divided_price_is_never_the_pack_price(self):
+        # An unitemised discount makes 2.00 + 0.05 tie to the total; 0.05 is
+        # still not the price of a 120 g pack.
+        data = {
+            "total": 2.05,
+            "line_items": [self._item(120, 0.05, 6.0), self._bag(2.0)],
+        }
+        verify_items(data)
+        assert data["line_items"][0]["quantity"] == 120
+
+    @pytest.mark.parametrize(
+        "unit_price, total_price",
+        [(0.0, 1.20), (None, 1.20), (1.20, None)],
+        ids=["divided_to_zero", "no_unit_price", "no_total"],
+    )
+    def test_one_price_is_the_pack_price(self, unit_price, total_price):
+        data = {
+            "total": 1.20,
+            "line_items": [self._item(330, unit_price, total_price, "ml")],
+        }
+        verify_items(data)
+        item = data["line_items"][0]
+        assert (item["quantity"], item["unit_price"], item["total_price"]) == (
+            1,
+            1.20,
+            1.20,
+        )
+
+    @pytest.mark.parametrize("unit_raw", ["γρ", "г", "мл"])
+    def test_greek_and_cyrillic_units(self, unit_raw):
+        data = {"total": 3.35, "line_items": [self._item(120, 3.35, 402.0, unit_raw)]}
+        verify_items(data)
+        assert data["line_items"][0]["total_price"] == 3.35
+
+    def test_priceless_rows_do_not_block_resolution(self):
+        heading = {"name": "DAIRY AND MILK PRODUCTS SECTION"}
+        milk = {"name": "Milk", "quantity": 1, "unit_price": 2.5, "total_price": None}
+        data = {
+            "total": 5.85,
+            "line_items": [heading, self._item(120, 3.35, 402.0), milk],
+        }
+        verify_items(data)
+        (nut,) = [i for i in data["line_items"] if i.get("unit_quantity") == 120]
+        assert (nut["quantity"], nut["total_price"]) == (1, 3.35)
+
+    def test_many_items_resolved_together(self):
+        data = {
+            "total": 3.35 * 6,
+            "line_items": [
+                self._item(120, 3.35, 402.0, name=f"Nut {n}") for n in range(6)
+            ],
+        }
+        verify_items(data)
+        assert [i["quantity"] for i in data["line_items"]] == [1] * 6
+
+    @pytest.mark.parametrize(
+        "item",
+        [
+            {"quantity": 6, "unit_raw": "g", "unit_quantity": 120},  # 6 x 120 g
+            {"quantity": 2, "unit_raw": "kg", "unit_quantity": 2},  # 2 x 2 kg
+            {"quantity": 5, "unit_raw": "g", "unit_quantity": 5},  # below 10
+            {"quantity": 330, "unit_raw": "pcs", "unit_quantity": 330},
+            {"quantity": 0.975, "unit_raw": "g", "unit_quantity": 0.975},
+        ],
+        ids=["multipack", "kg", "small", "pcs", "fraction"],
+    )
+    def test_left_alone(self, item):
+        item.update(name="Choco Bar", unit_price=2.40, total_price=2.40)
+        data = {"total": 2.40, "line_items": [item]}
+        verify_items(data)
+        assert data["line_items"][0]["quantity"] == item["quantity"]
+
+    def test_unrelated_prices_left_alone(self):
+        data = {"total": 7.10, "line_items": [self._item(120, 2.40, 7.10)]}
+        verify_items(data)
+        assert data["line_items"][0]["quantity"] == 120
 
 
 # ---------------------------------------------------------------------------
@@ -421,6 +617,67 @@ class TestVerifyItemsIntegration:
 # ---------------------------------------------------------------------------
 
 
+class TestItemsIncomplete:
+    """``items_incomplete``: the document's own items fall short of its total."""
+
+    @staticmethod
+    def _cv(total, prices, **extra):
+        return cross_validate_receipt(
+            {
+                "total": total,
+                "line_items": [{"total_price": p} for p in prices],
+                **extra,
+            }
+        )
+
+    def test_sum_between_10_and_50_percent_off_is_incomplete(self):
+        result = self._cv("100.00", ["50.00", "30.00"])
+        assert result.items_incomplete
+        assert not result.needs_review
+
+    def test_sum_within_10_percent_is_complete(self):
+        assert not self._cv("100.00", ["50.00", "45.00"]).items_incomplete
+
+    def test_matching_sum_is_complete(self):
+        assert not self._cv("5.50", ["2.50", "3.00"]).items_incomplete
+
+    def test_fewer_items_than_declared_with_a_gap_is_incomplete(self):
+        result = self._cv("100.00", ["50.00", "48.00"], declared_item_count=4)
+        assert result.item_count_mismatch == 2
+        assert result.items_incomplete
+
+    def test_fewer_items_than_declared_but_sum_agrees_is_complete(self):
+        result = self._cv("100.00", ["60.00", "40.00"], declared_item_count=3)
+        assert result.item_count_mismatch == 1
+        assert not result.items_incomplete
+
+    def test_net_priced_items_plus_printed_tax_are_complete(self):
+        result = self._cv("119.00", ["60.00", "40.00"], subtotal="100.00", tax="19.00")
+        assert not result.items_incomplete
+
+    def test_us_sales_tax_over_10_percent_is_complete(self):
+        result = self._cv("230.00", ["120.00", "80.00"], tax="30.00")
+        assert not result.items_incomplete
+
+    def test_items_over_total_by_a_printed_discount_are_complete(self):
+        result = self._cv("80.00", ["60.00", "40.00"], discount="20.00")
+        assert not result.items_incomplete
+
+    def test_tax_and_discount_together_are_complete(self):
+        # 100 - 20 discount = 80, + 16 tax = 96
+        result = self._cv("96.00", ["60.00", "40.00"], tax="16.00", discount="20.00")
+        assert not result.items_incomplete
+
+    def test_tax_that_does_not_explain_the_gap_is_incomplete(self):
+        result = self._cv("119.00", ["60.00", "40.00"], tax="5.00")
+        assert result.items_incomplete
+
+    def test_implausibly_large_tax_does_not_excuse_missing_items(self):
+        # 50 of 100 printed with a "tax" of 50: a misread, not a net invoice
+        result = self._cv("100.00", ["30.00", "20.00"], tax="50.00")
+        assert result.items_incomplete
+
+
 class TestCrossValidateReceipt:
     def test_matching_sum(self):
         extracted = {
@@ -501,6 +758,62 @@ class TestCrossValidateReceipt:
         result = cross_validate_receipt(extracted)
         assert result.needs_review
         assert any("amount lines" in w for w in result.warnings)
+
+    @staticmethod
+    def _noisy_ocr() -> str:
+        """Eight money lines (VAT table, weights, qty x price), one real item."""
+        return (
+            "SHOP\nMILK 1.45\nVAT 19% 0.23\nNET 1.22\nWEIGHT 0.500 kg 2.90\n"
+            "2 x 0.72\nRATE 1.10\nCHANGE 0.55\nPAID 2.00\nTOTAL 1.45\n"
+        )
+
+    def test_coverage_warning_does_not_flag_when_the_sum_matches(self):
+        extracted = {
+            "total": "1.45",
+            "raw_text": self._noisy_ocr(),
+            "line_items": [{"total_price": "1.45"}],
+        }
+        result = cross_validate_receipt(extracted)
+        assert any("amount lines" in w for w in result.warnings)
+        assert not result.needs_review
+
+    def test_coverage_flags_when_the_sum_is_a_few_percent_off(self):
+        extracted = {
+            "total": "1.60",
+            "raw_text": self._noisy_ocr(),
+            "line_items": [{"total_price": "1.45"}],
+        }
+        assert cross_validate_receipt(extracted).needs_review
+
+    def test_large_sum_mismatch_flags_whatever_the_coverage(self):
+        extracted = {
+            "total": "3.60",
+            "raw_text": self._noisy_ocr(),
+            "line_items": [{"total_price": "1.45"}],
+        }
+        assert cross_validate_receipt(extracted).needs_review
+
+    def test_sum_within_tolerance_of_a_large_total_passes(self):
+        # 3564.2 against 3564.0: inside 1 percent of the printed total.
+        ocr = "\n".join(f"LINE {i} {i + 100}.00" for i in range(12)) + "\nTOTAL 3564.0"
+        extracted = {
+            "total": "3564.0",
+            "raw_text": ocr,
+            "line_items": [{"total_price": "3564.2"}],
+        }
+        assert not cross_validate_receipt(extracted).needs_review
+
+    def test_missing_total_or_zero_sum_unchanged(self):
+        assert not cross_validate_receipt(
+            {"raw_text": self._noisy_ocr(), "line_items": [{"total_price": "1.45"}]}
+        ).needs_review
+        assert not cross_validate_receipt(
+            {
+                "total": "1.45",
+                "raw_text": self._noisy_ocr(),
+                "line_items": [{"total_price": "0"}],
+            }
+        ).needs_review
 
     def test_full_extraction_no_coverage_warning(self):
         ocr = "SHOP\nMILK 1.20\nBREAD 0.90\nEGGS 2.30\nTOTAL 4.40\n"
@@ -1032,3 +1345,109 @@ class TestRecoverLineItems:
         monkeypatch.setattr(structurer, "structure_ocr_text", _fail)
         extracted = self._extracted()
         assert recover_line_items(extracted) is False
+
+
+# ---------------------------------------------------------------------------
+# NaN input and flag indices after removals
+# ---------------------------------------------------------------------------
+
+
+class TestNonFiniteAndIndexRemap:
+    @pytest.mark.parametrize("bad", [float("nan"), "nan", float("inf"), "-Infinity"])
+    @pytest.mark.parametrize("field", ["total_price", "quantity", "unit_price"])
+    def test_non_finite_number_does_not_raise(self, field, bad):
+        item = {"name": "Milk", "quantity": 1, "unit_price": 2.0, "total_price": 2.0}
+        item[field] = bad
+        extracted = {"line_items": [item], "total": 2.0}
+        result = verify_items(extracted)
+        assert len(extracted["line_items"]) == 1
+        assert result.removed_indices == []
+        assert cross_validate_receipt(extracted) is not None
+
+    def test_flag_index_follows_removed_garbage_row(self):
+        extracted = {
+            "line_items": [
+                {"name": "VAT 22.00 %", "quantity": 1, "total_price": 0.0},
+                {"name": "Bread", "quantity": 1, "unit_price": 1.5, "total_price": 1.5},
+                {
+                    "name": "Cheese",
+                    "quantity": 2,
+                    "unit_price": 3.0,
+                    "total_price": 7.0,
+                },
+            ]
+        }
+        result = verify_items(extracted)
+        assert result.removed_indices == [0]
+        flags = [f for f in result.flags if f.issue == "math_mismatch"]
+        assert [f.item_index for f in flags] == [1]
+        assert extracted["line_items"][flags[0].item_index]["name"] == "Cheese"
+
+    def test_flag_on_a_removed_row_is_dropped(self):
+        extracted = {
+            "line_items": [
+                {
+                    "name": "VAT 22.00 %",
+                    "quantity": 2,
+                    "unit_price": 3.0,
+                    "total_price": 7,
+                },
+                {"name": "Bread", "quantity": 1, "unit_price": 1.5, "total_price": 1.5},
+            ]
+        }
+        result = verify_items(extracted)
+        assert result.removed_indices == [0]
+        assert result.flags == []
+        assert result.items_flagged == 0
+
+    def test_indices_shift_by_removals_before_them(self):
+        garbage = {"name": "VAT 5.00 %", "quantity": 1, "total_price": 0.0}
+        bad = {"quantity": 2, "unit_price": 3.0, "total_price": 7.0}
+        extracted = {
+            "line_items": [
+                dict(garbage),
+                {"name": "Cheese", **bad},
+                dict(garbage),
+                {"name": "Butter", **bad},
+            ]
+        }
+        result = verify_items(extracted)
+        assert sorted(f.item_index for f in result.flags) == [0, 1]
+        assert [i["name"] for i in extracted["line_items"]] == ["Cheese", "Butter"]
+
+    def test_no_removal_keeps_indices(self):
+        extracted = {
+            "line_items": [
+                {"name": "Cheese", "quantity": 2, "unit_price": 3.0, "total_price": 7.0}
+            ]
+        }
+        result = verify_items(extracted)
+        assert [f.item_index for f in result.flags] == [0]
+
+    def test_llm_correction_lands_on_the_right_row(self, monkeypatch):
+        from alibi.extraction import structurer
+        from alibi.extraction.item_verifier import verify_items_llm
+
+        extracted = {
+            "line_items": [
+                {"name": "VAT 22.00 %", "quantity": 1, "total_price": 0.0},
+                {"name": "Bread", "quantity": 1, "unit_price": 1.5, "total_price": 1.5},
+                {
+                    "name": "Cheese",
+                    "quantity": 2,
+                    "unit_price": 3.0,
+                    "total_price": 7.0,
+                },
+            ]
+        }
+        result = verify_items(extracted)
+        idx = result.flags[0].item_index
+        monkeypatch.setattr(
+            structurer,
+            "structure_ocr_text",
+            lambda *a, **kw: {"corrections": [{"index": idx, "total_price": 6.0}]},
+        )
+        verify_items_llm(extracted, result.flags, "Cheese 2 x 3.00 6.00")
+        assert extracted["line_items"][0]["total_price"] == 1.5
+        assert extracted["line_items"][-1]["name"] == "Cheese"
+        assert extracted["line_items"][-1]["total_price"] == 6.0

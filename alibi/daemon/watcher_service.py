@@ -12,6 +12,7 @@ import signal
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -68,6 +69,9 @@ class DebouncedEventHandler(FileSystemEventHandler):
         supported_extensions: Optional[set[str]] = None,
         yaml_callback: Optional[Callable[[Path], Any]] = None,
         yaml_delete_callback: Optional[Callable[[Path], Any]] = None,
+        delete_quiet_seconds: float = 10.0,
+        delete_batch_limit: int = 5,
+        delete_window_seconds: float = 300.0,
     ) -> None:
         """Initialize the event handler.
 
@@ -78,6 +82,13 @@ class DebouncedEventHandler(FileSystemEventHandler):
             supported_extensions: Set of file extensions to process
             yaml_callback: Function to call when .alibi.yaml is modified
             yaml_delete_callback: Function to call when .alibi.yaml is deleted
+            delete_quiet_seconds: A YAML deletion is acted on this long after
+                it happened; a YAML recreated in the meantime (an editor
+                save) is kept
+            delete_batch_limit: When more YAML deletions than this happened
+                within ``delete_window_seconds`` (a folder removed, a store
+                restore, a slow sync sweep), deletions due then remove nothing
+            delete_window_seconds: Window for ``delete_batch_limit``
         """
         super().__init__()
         self.process_callback = process_callback
@@ -88,6 +99,12 @@ class DebouncedEventHandler(FileSystemEventHandler):
         self.yaml_delete_callback = yaml_delete_callback
         self.pending: dict[str, WatchedFile] = {}
         self.pending_yaml: dict[str, WatchedFile] = {}
+        self.delete_quiet_seconds = delete_quiet_seconds
+        self.delete_batch_limit = delete_batch_limit
+        self.delete_window_seconds = delete_window_seconds
+        # path -> (path, time deleted)
+        self.pending_yaml_deletes: dict[str, tuple[Path, float]] = {}
+        self._yaml_delete_times: deque[float] = deque()
         self._lock = threading.Lock()
         self.processed_count = 0
         self.last_activity: Optional[datetime] = None
@@ -108,8 +125,10 @@ class DebouncedEventHandler(FileSystemEventHandler):
 
         path = Path(event.src_path)
 
-        # Ignore .alibi.yaml on creation (created by our pipeline)
+        # Ignore .alibi.yaml on creation (created by our pipeline), but a
+        # YAML written back after a deletion event is no longer deleted.
         if self._is_yaml_file(path):
+            self._cancel_yaml_delete(path)
             return
 
         if not self._is_supported(path):
@@ -125,6 +144,8 @@ class DebouncedEventHandler(FileSystemEventHandler):
 
         path = Path(event.src_path)
 
+        if self._is_yaml_file(path):
+            self._cancel_yaml_delete(path)
         # Route .alibi.yaml modifications to YAML pending queue
         if self._is_yaml_file(path) and self.yaml_callback:
             logger.info(f"YAML modified: {path.name}")
@@ -143,13 +164,18 @@ class DebouncedEventHandler(FileSystemEventHandler):
 
         path = Path(event.src_path)
 
-        # Route .alibi.yaml deletions immediately (no debounce)
+        # Queue .alibi.yaml deletions; process_pending acts on each one
+        # delete_quiet_seconds after it happened.
         if self._is_yaml_file(path) and self.yaml_delete_callback:
             logger.info(f"YAML deleted: {path.name}")
-            try:
-                self.yaml_delete_callback(path)
-            except Exception as e:
-                logger.error(f"Error handling YAML deletion {path.name}: {e}")
+            now = time.monotonic()
+            with self._lock:
+                self.pending_yaml_deletes[str(path)] = (path, now)
+                self._yaml_delete_times.append(now)
+
+    def _cancel_yaml_delete(self, path: Path) -> None:
+        with self._lock:
+            self.pending_yaml_deletes.pop(str(path), None)
 
     def on_moved(self, event: Any) -> None:
         """Handle file move events (e.g., temp file renamed)."""
@@ -157,6 +183,9 @@ class DebouncedEventHandler(FileSystemEventHandler):
             return
 
         dest_path = Path(event.dest_path)
+        if self._is_yaml_file(dest_path):
+            # Saved by write-to-temp + rename: the YAML is back.
+            self._cancel_yaml_delete(dest_path)
         if not self._is_supported(dest_path):
             return
 
@@ -272,6 +301,8 @@ class DebouncedEventHandler(FileSystemEventHandler):
             for key in yaml_remove:
                 del self.pending_yaml[key]
 
+            ready_deletes, recent_deletes = self._due_yaml_deletes()
+
         # Process ready document files outside lock
         processed = []
         for path in ready:
@@ -300,7 +331,45 @@ class DebouncedEventHandler(FileSystemEventHandler):
                     if self.on_error:
                         self.on_error(path, e)
 
+        self._process_yaml_deletes(ready_deletes, recent_deletes)
         return processed
+
+    def _due_yaml_deletes(self) -> tuple[list[Path], int]:
+        """Deletions older than the quiet period whose YAML is still gone,
+        and the count of YAML deletions within the window. Call under lock."""
+        now = time.monotonic()
+        while (
+            self._yaml_delete_times
+            and now - self._yaml_delete_times[0] > self.delete_window_seconds
+        ):
+            self._yaml_delete_times.popleft()
+        due = [
+            key
+            for key, (_p, at) in self.pending_yaml_deletes.items()
+            if now - at > self.delete_quiet_seconds
+        ]
+        paths = [self.pending_yaml_deletes.pop(key)[0] for key in due]
+        return [p for p in paths if not p.exists()], len(self._yaml_delete_times)
+
+    def _process_yaml_deletes(self, paths: list[Path], recent: int) -> None:
+        """Act on due YAML deletions, unless too many happened recently."""
+        if not paths or self.yaml_delete_callback is None:
+            return
+        if recent > self.delete_batch_limit:
+            logger.error(
+                f"{recent} YAML files deleted within "
+                f"{self.delete_window_seconds:.0f} s (limit "
+                f"{self.delete_batch_limit}); no document records were removed "
+                f"for: "
+                + ", ".join(str(p) for p in sorted(paths))
+                + ". Delete those documents explicitly if that was intended."
+            )
+            return
+        for path in paths:
+            try:
+                self.yaml_delete_callback(path)
+            except Exception as e:
+                logger.error(f"Error handling YAML deletion {path.name}: {e}")
 
     @property
     def pending_count(self) -> int:

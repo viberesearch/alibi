@@ -180,7 +180,7 @@ def recompute_pending_comparable_prices(
     rows = db.fetchall(
         "SELECT id, name, quantity, unit, unit_quantity, total_price, "
         "       comparable_unit, comparable_unit_price "
-        "FROM fact_items "
+        "FROM reliable_fact_items "
         "WHERE total_price IS NOT NULL "
         "AND (comparable_unit_price IS NULL "
         "     OR comparable_unit IS NULL OR comparable_unit IN ('pcs', 'other') "

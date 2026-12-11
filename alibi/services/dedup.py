@@ -15,14 +15,19 @@ from alibi.db.connection import DatabaseManager
 logger = logging.getLogger(__name__)
 
 
-def deduplicate_facts(db: DatabaseManager, *, apply: bool = False) -> DedupReport:
+def deduplicate_facts(
+    db: DatabaseManager, *, apply: bool = False, delete_redundant: bool = False
+) -> DedupReport:
     """Find duplicate facts and, when ``apply`` is set, resolve the safe ones.
 
-    Safe duplicates (corroborated by item price overlap, perceptual-hash match,
-    or a zero-item twin) are resolved by deleting the redundant twin; ambiguous
-    pairs are returned under :attr:`DedupReport.review` for a human to judge.
+    Safe duplicates (corroborated by item price overlap on two or more
+    distinct prices with matching times, or a zero-item non-slip twin) are
+    resolved by attaching the redundant twin's documents to the keeper's cloud;
+    no document is deleted unless ``delete_redundant`` is set, and a twin
+    with owner-confirmed items is kept (both: review). Ambiguous pairs are
+    returned under :attr:`DedupReport.review` for a human to judge.
     """
-    return dedup_pass(db, apply=apply)
+    return dedup_pass(db, apply=apply, delete_redundant=delete_redundant)
 
 
 def deduplicate_after_batch(db: DatabaseManager) -> DedupReport:

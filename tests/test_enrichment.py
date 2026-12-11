@@ -605,6 +605,18 @@ class TestEnrichPendingItems:
         mock_lookup.assert_not_called()
 
     @patch("alibi.enrichment.service.cached_lookup")
+    def test_skips_user_confirmed(self, mock_lookup, db):
+        mock_lookup.return_value = SAMPLE_PRODUCT
+        _seed_fact_item(db, item_id="item-ok", brand=None, category="Spreads")
+        db.get_connection().execute(
+            "UPDATE fact_items SET enrichment_source = 'user_confirmed' "
+            "WHERE id = 'item-ok'"
+        )
+
+        assert enrich_pending_items(db) == []
+        mock_lookup.assert_not_called()
+
+    @patch("alibi.enrichment.service.cached_lookup")
     def test_respects_limit_parameter(self, mock_lookup, db):
         mock_lookup.return_value = SAMPLE_PRODUCT
         for i in range(5):

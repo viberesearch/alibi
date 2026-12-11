@@ -68,10 +68,13 @@ _SELECT_EXPR = (
 )
 
 # Built from module constants only (no user input) -- safe despite S608.
+# Facts marked ``items_unreliable`` (item names that are OCR hallucinations)
+# keep their items but are left out of the analytics mirror.
 _INSERT_SQL = (  # noqa: S608
     f"INSERT OR REPLACE INTO item_stars ({', '.join(_INSERT_COLUMNS)}) "
     f"SELECT {_SELECT_EXPR} "
-    "FROM fact_items fi JOIN facts f ON fi.fact_id = f.id"
+    "FROM fact_items fi JOIN facts f ON fi.fact_id = f.id "
+    "WHERE f.items_unreliable = 0"
 )
 
 
@@ -83,7 +86,7 @@ def refresh_fact(cursor: Cursor, fact_id: str) -> None:
     enrichment writes made since the last refresh.
     """
     cursor.execute("DELETE FROM item_stars WHERE fact_id = ?", (fact_id,))
-    cursor.execute(_INSERT_SQL + " WHERE fi.fact_id = ?", (fact_id,))
+    cursor.execute(_INSERT_SQL + " AND fi.fact_id = ?", (fact_id,))
 
 
 def rebuild_all(cursor: Cursor) -> int:

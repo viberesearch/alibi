@@ -476,3 +476,78 @@ class TestTransactionConfirmationDetection:
             "Ποσό: EUR 250.00\n"
         )
         assert _looks_like_transaction_confirmation_text(text) is False
+
+
+# ---------------------------------------------------------------------------
+# Scanned PDFs: OCR provenance and total cross-check per page
+# ---------------------------------------------------------------------------
+
+
+def _prov(model: str, route: str, other: str | None) -> dict:
+    return {"model": model, "route": route, "other_text": other}
+
+
+class TestPdfPageProvenance:
+    def test_engines_routes_and_agreeing_total(self):
+        from alibi.extraction.pdf import _apply_page_provenance
+
+        extracted = {"total": 42.5, "document_type": "invoice"}
+        provs = [
+            _prov("apple-vision", "apple_vision", "INVOICE 7\nNet 30.00"),
+            _prov("glm-ocr", "primary", "VAT 12.50\nTOTAL 42.50"),
+        ]
+        _apply_page_provenance(extracted, provs, "invoice")
+        assert extracted["_ocr_model"] == "apple-vision+glm-ocr"
+        assert extracted["_ocr_route"] == "apple_vision+primary"
+        assert extracted["_ocr_cross_check"] == "agree"
+        assert "_cv_needs_review" not in extracted
+
+    def test_disagreeing_total_flags_review(self):
+        from alibi.extraction.pdf import _apply_page_provenance
+
+        extracted = {"total": 42.5}
+        provs = [_prov("glm-ocr", "primary", "Bread 1.20\nTOTAL 48.50")]
+        _apply_page_provenance(extracted, provs, "receipt")
+        assert extracted["_ocr_cross_check"] == "disagree"
+        assert extracted["_cv_needs_review"] is True
+
+    def test_page_without_other_reading_skips_cross_check(self):
+        # Page 2 holds the total but has no second reading: comparing page 1's
+        # other text alone would report a false disagreement.
+        from alibi.extraction.pdf import _apply_page_provenance
+
+        extracted = {"total": 42.5}
+        provs = [
+            _prov("apple-vision", "apple_vision", "Subtotal 10.00\nTOTAL 10.00"),
+            _prov("glm-ocr", "primary", None),
+        ]
+        _apply_page_provenance(extracted, provs, "receipt")
+        assert extracted["_ocr_model"] == "apple-vision+glm-ocr"
+        assert "_ocr_cross_check" not in extracted
+        assert "_cv_needs_review" not in extracted
+
+    def test_ocr_pages_run_with_provenance(self):
+        pytest.importorskip("pdf2image")
+        from PIL import Image
+
+        from alibi.extraction.pdf import extract_pdf_via_vision
+
+        def fake_ocr(path, **kwargs):
+            assert kwargs.get("use_apple_vision", True) is True
+            kwargs["provenance"].update(
+                _prov("apple-vision", "apple_vision", "TOTAL 9.99")
+            )
+            return "SHOP\nTOTAL 9.99", False
+
+        parsed = MagicMock(confidence=1.0, data={"total": 9.99}, gaps=[])
+        with (
+            patch(
+                "pdf2image.convert_from_path",
+                return_value=[Image.new("RGB", (20, 20))],
+            ),
+            patch("alibi.extraction.ocr.ocr_image_with_retry", side_effect=fake_ocr),
+            patch("alibi.extraction.text_parser.parse_ocr_text", return_value=parsed),
+        ):
+            result = extract_pdf_via_vision(Path("scan.pdf"), doc_type="receipt")
+        assert result["_ocr_model"] == "apple-vision"
+        assert result["_ocr_cross_check"] == "agree"

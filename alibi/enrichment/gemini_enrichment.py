@@ -219,7 +219,7 @@ def enrich_items_by_gemini(
     if _item_ids:
         _ph = ",".join("?" for _ in _item_ids)
         _uq_rows = db.fetchall(
-            f"SELECT id FROM fact_items WHERE id IN ({_ph}) "
+            f"SELECT id FROM reliable_fact_items WHERE id IN ({_ph}) "
             "AND unit_quantity IS NOT NULL",
             tuple(_item_ids),
         )
@@ -321,7 +321,7 @@ def normalize_names_by_gemini(
 
     rows = db.fetchall(
         "SELECT fi.id, fi.name, fi.barcode "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "WHERE fi.name_normalized = fi.name "
         "AND fi.name IS NOT NULL AND fi.name != '' "
         "LIMIT ?",
@@ -366,11 +366,12 @@ def enrich_pending_by_gemini(
     rows = db.fetchall(
         "SELECT fi.id, fi.name, fi.barcode, f.vendor_key, fi.brand, "
         "fi.unit_quantity AS current_uq "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE (fi.brand IS NULL OR fi.brand = '') "
         "AND (fi.category IS NULL OR fi.category = '') "
         "AND fi.name IS NOT NULL AND fi.name != '' "
+        "AND COALESCE(fi.enrichment_source, '') != 'user_confirmed' "
         "LIMIT ?",
         (limit,),
     )

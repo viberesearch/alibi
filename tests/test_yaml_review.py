@@ -219,3 +219,28 @@ class TestScanLowConfidenceYamls:
         results = scan_low_confidence_yamls(threshold=0.5)
         names = [p.name for p, _ in results]
         assert "nested.jpg" in names
+
+
+def test_review_edit_opens_yaml_in_type_folder(db, tmp_path: Path) -> None:
+    """`lt review --edit` opens the document's YAML under system/receipt/."""
+    from unittest.mock import MagicMock, patch
+
+    from click.testing import CliRunner
+
+    from alibi.cli import cli
+
+    source = tmp_path / "IMG_0103.jpeg"
+    source.touch()
+    yaml_path = write_yaml_cache(source, {"vendor": "T"}, "receipt", confidence=0.2)
+    assert yaml_path is not None and not get_yaml_path(source).exists()
+    config = MagicMock()
+    config.get_inbox_path.return_value = tmp_path
+    with (
+        patch("alibi.commands.misc.get_config", return_value=config),
+        patch("alibi.commands.misc.get_db", return_value=db),
+        patch("alibi.commands.misc.subprocess.run") as run,
+        patch.dict("os.environ", {"EDITOR": "true"}),
+    ):
+        result = CliRunner().invoke(cli, ["review", "--edit"])
+    assert result.exit_code == 0, result.output
+    run.assert_called_once_with(["true", str(yaml_path)])

@@ -474,6 +474,38 @@ class TestTurkishCardSlipReclassification:
         for real in ["Milk", "EKMEK", "Soft Facial Tissue", "Sugar 1kg", "Red Bull"]:
             assert not ProcessingPipeline._is_junk_item(real), real
 
+    def test_long_product_names_are_not_junk(self):
+        for real in [
+            "Алма ақ құйма өлшемді / Яблоки белый налив весовые, кг",
+            'Пиво "Тестовое" светлое нефильтрованное пастеризованное, 500 мл',
+            "Barcode: 4600000000017 TEST BRAND ENERGY DRINK 250 ML x2",
+        ]:
+            assert len(real) > 50
+            assert not ProcessingPipeline._is_junk_item(real), real
+
+    def test_long_slip_text_with_number_runs_is_junk(self):
+        assert ProcessingPipeline._is_junk_item(
+            "Документ по чеку 4321098 Платеж успешно совершен 987654321012"
+        )
+
+    def test_kz_receipt_after_card_slip_stays_receipt(self):
+        """One long bilingual item + card slip on top -> still a receipt."""
+        extraction = {
+            "vendor": 'ТОО "Тестовый магазин"',
+            "card_last4": "4321",
+            "authorization_code": "123456",
+            "terminal_id": "12345678",
+            "payment_method": "card",
+            "line_items": [
+                {
+                    "name": "Алма ақ құйма өлшемді / Яблоки белый налив весовые, кг",
+                    "total_price": 1000.0,
+                }
+            ],
+            "raw_text": "Оплата Сумма: 1000 Карта: *4321 VISA RRN: 123456789012",
+        }
+        assert not ProcessingPipeline._looks_like_payment_confirmation(extraction)
+
     def test_turkish_slip_no_card_fields_reclassified_via_raw_text(self):
         """No real items + AUTH/VISA/TOPLAM in raw text -> payment confirmation."""
         extraction = {
@@ -573,3 +605,143 @@ class TestSberbankSlipDetection:
                 "payment_method": "card",
             }
         )
+
+
+class TestSlipJunkItemsCleared:
+    """A card slip has no basket: its junk "items" must not reach the YAML."""
+
+    _SBER = (
+        "Кофемания\nПАО СБЕРБАНК Оплата\nСумма (Руб): 1441.00\n"
+        "Комиссия за операцию - 0 Руб.\nОДОБРЕНО\nRRN: 632890317524\n"
+    )
+
+    def test_reclassified_slip_ends_with_no_line_items(
+        self, pipeline: ProcessingPipeline
+    ):
+        data = {
+            "line_items": [
+                {"name": "Комиссия за операцию", "total_price": 1441.0},
+                {"name": "Сумма (Руб): Комиссия за операцию - 0 Руб. RRN:"},
+            ],
+            "raw_text": self._SBER,
+        }
+        doc_type = pipeline._apply_type_overrides(DocumentType.RECEIPT, data)
+        assert doc_type == DocumentType.PAYMENT_CONFIRMATION
+        assert data["line_items"] == []
+
+    def test_slip_typed_by_the_extractor_is_cleaned_too(
+        self, pipeline: ProcessingPipeline
+    ):
+        data = {
+            "line_items": [{"name": "T.GIDA %10 *", "total_price": 99.0}],
+            "raw_text": "KREDI KARTI\nAUTH CODE 1234",
+        }
+        pipeline._apply_type_overrides(DocumentType.PAYMENT_CONFIRMATION, data)
+        assert data["line_items"] == []
+
+    def test_slip_with_one_real_item_keeps_it(self, pipeline: ProcessingPipeline):
+        data = {
+            "line_items": [
+                {"name": "Комиссия за операцию", "total_price": 0.0},
+                {"name": "Яблоки Гала", "total_price": 1515.0},
+            ],
+            "raw_text": self._SBER,
+        }
+        pipeline._apply_type_overrides(DocumentType.PAYMENT_CONFIRMATION, data)
+        assert len(data["line_items"]) == 2
+
+    def test_slip_with_one_service_payment_keeps_it(self, pipeline: ProcessingPipeline):
+        data = {"line_items": [{"name": "Оплата парковки", "total_price": 5.0}]}
+        pipeline._clear_slip_junk_items(data)
+        assert len(data["line_items"]) == 1
+
+    @pytest.mark.parametrize(
+        "name",
+        ["Оплата", "Оплата картой", "Оплата покупки", "Платеж за товары и услуги"],
+    )
+    def test_slip_payment_labels_stay_junk(
+        self, pipeline: ProcessingPipeline, name: str
+    ):
+        data = {"line_items": [{"name": name, "total_price": 5.0}]}
+        pipeline._clear_slip_junk_items(data)
+        assert data["line_items"] == []
+
+    def test_receipt_with_card_payment_line_stays_a_receipt(
+        self, pipeline: ProcessingPipeline
+    ):
+        data = {
+            "line_items": [{"name": "Пирог с капустой", "total_price": 179.9}],
+            "raw_text": "Пирог с капустой 179.90\nОплата картой 179.90",
+        }
+        doc_type = pipeline._apply_type_overrides(DocumentType.RECEIPT, data)
+        assert doc_type == DocumentType.RECEIPT
+        assert len(data["line_items"]) == 1
+
+    def test_turkish_tax_line_is_junk(self):
+        assert ProcessingPipeline._is_junk_item("T.GIDA")
+        assert not ProcessingPipeline._is_junk_item("Toz şeker")
+
+
+class TestMissingCriticalFields:
+    def test_receipt_without_vendor_and_date_is_flagged(self):
+        gaps = ProcessingPipeline._missing_critical_fields(
+            {"total": 5.0, "vendor": None, "date": ""}, DocumentType.RECEIPT
+        )
+        assert gaps == ["vendor", "date"]
+
+    def test_complete_receipt_has_no_gaps(self):
+        data = {"vendor": "V", "date": "2026-01-01", "total": 5.0}
+        assert (
+            ProcessingPipeline._missing_critical_fields(data, DocumentType.RECEIPT)
+            == []
+        )
+
+    def test_invoice_uses_issuer_and_issue_date(self):
+        data = {"issuer": "V", "issue_date": "2026-01-01", "amount": 5.0}
+        assert (
+            ProcessingPipeline._missing_critical_fields(data, DocumentType.INVOICE)
+            == []
+        )
+
+    def test_slip_without_vendor_is_not_flagged(self):
+        assert (
+            ProcessingPipeline._missing_critical_fields(
+                {"total": 5.0}, DocumentType.PAYMENT_CONFIRMATION
+            )
+            == []
+        )
+
+    def test_write_cache_flags_missing_vendor_and_date(
+        self, pipeline: ProcessingPipeline, tmp_path: Path
+    ):
+        from alibi.processing.pipeline import _ExtractionMeta
+
+        def written(data: dict[str, Any], doc_type: DocumentType) -> bool:
+            with patch("alibi.processing.pipeline.write_yaml_cache") as write:
+                pipeline._write_cache(
+                    tmp_path / "r.jpg",
+                    data,
+                    doc_type,
+                    _ExtractionMeta(confidence=0.95),
+                )
+            return write.call_args.kwargs["needs_review"]
+
+        assert written({"total": 5.0}, DocumentType.RECEIPT) is True
+        full = {"vendor": "V", "date": "2026-01-01", "total": 5.0}
+        assert written(full, DocumentType.RECEIPT) is False
+        assert written({"total": 5.0}, DocumentType.PAYMENT_CONFIRMATION) is False
+
+    def test_partial_cross_check_needs_review(
+        self, pipeline: ProcessingPipeline, tmp_path: Path
+    ):
+        from alibi.processing.pipeline import _ExtractionMeta
+
+        full = {"vendor": "V", "date": "2026-01-01", "total": 5.0}
+        with patch("alibi.processing.pipeline.write_yaml_cache") as write:
+            pipeline._write_cache(
+                tmp_path / "r.jpg",
+                full,
+                DocumentType.RECEIPT,
+                _ExtractionMeta(confidence=0.95, ocr_cross_check="partial"),
+            )
+        assert write.call_args.kwargs["needs_review"] is True

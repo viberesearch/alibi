@@ -192,7 +192,7 @@ def find_cross_vendor_matches(
                     LIMIT 1),
                    f.vendor_key
                ) as vendor_name
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         JOIN facts f ON fi.fact_id = f.id
         WHERE fi.name IS NOT NULL
         AND f.vendor_key IS NOT NULL

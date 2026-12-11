@@ -32,8 +32,9 @@ from alibi.db.models import (
     TaxType,
     UnitType,
 )
-from alibi.extraction.text_parser import _clean_invoice_item_name
-from alibi.normalizers.currency import normalize_currency
+from alibi.extraction.text_parser import _clean_invoice_item_name, normalize_time_value
+from alibi.normalizers.jurisdiction import document_currency
+from alibi.normalizers.scripts import fold_mixed_script_tokens
 from alibi.normalizers.units import normalize_unit
 from alibi.refiners.base import _normalize_amount, _parse_quantity_unit
 
@@ -42,12 +43,23 @@ from alibi.refiners.base import _normalize_amount, _parse_quantity_unit
 # ---------------------------------------------------------------------------
 
 _NAME_UNIT_PATTERN = re.compile(
-    r"\b(\d+(?:[.,]\d+)?)\s*(kg|g|gr|ml|l|lt|ltr|cl|oz|lb|lbs)\b",
+    r"\b(\d+(?:[.,]\d+)?)\s*(kg|g|gr|ml|l|lt|ltr|cl|oz|lb|lbs|gal)\b",
     re.IGNORECASE,
 )
 _TRAILING_UNIT_PATTERN = re.compile(
-    r"\s+(kg|g|gr|ml|l|lt|ltr|cl|oz|lb|lbs)\s*$",
+    r"\s+(kg|g|gr|ml|l|lt|ltr|cl|oz|lb|lbs|gal)\s*$",
     re.IGNORECASE,
+)
+# US fluid ounces ("SODA 12 FL OZ"): the size is kept as millilitres, so the
+# comparable price per litre follows without a new unit type.
+_FL_OZ_PATTERN = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*fl\.?\s*oz\b\.?", re.IGNORECASE)
+_ML_PER_FL_OZ = Decimal("29.5735")
+# A pack count ahead of the size ("SODA 12PK 12 FL OZ", "WATER 24 CT 16.9 FL OZ"):
+# the size on the label is one can, the price is for all of them.
+_PACK_PATTERN = re.compile(r"\b(\d{1,3})\s*(?:pk|pack|ct)\b\.?", re.IGNORECASE)
+# A fractional size ("MILK 1/2 GAL"): "\b(\d+)" would read only the 2.
+_FRACTION_UNIT_PATTERN = re.compile(
+    r"\b(\d+)\s*/\s*(\d+)\s*(kg|g|gr|ml|l|lt|ltr|cl|oz|lb|lbs|gal)\b", re.IGNORECASE
 )
 _BARE_NUMBER_PATTERN = re.compile(r"\s(\d{2,4})\s*$")
 _COMMON_GRAM_VALUES = frozenset(
@@ -196,7 +208,7 @@ def _parse_single_bundle(document_id: str, raw: dict[str, Any]) -> AtomParseResu
     # Normalize currency symbols/words (€, ΕΥΡΩ, ₽, "руб") and junk ("\n") to
     # ISO codes here at the source, so every atom built below carries a clean
     # code and downstream EUR conversion never silently drops a fact.
-    currency = normalize_currency(raw.get("currency") or "EUR")
+    currency = document_currency(raw)
 
     # --- Vendor atom ---
     vendor_atom = _parse_vendor_atom(document_id, raw)
@@ -207,10 +219,32 @@ def _parse_single_bundle(document_id: str, raw: dict[str, Any]) -> AtomParseResu
     dt_atom = _parse_datetime_atom(document_id, raw)
     if dt_atom:
         result.atoms.append(dt_atom)
+        # No vendor atom (none printed): the datetime atom carries the
+        # document's country so the collapsed fact still gets one.
+        country = str(raw.get("country") or "").strip()
+        if country and not vendor_atom:
+            dt_atom.data["country"] = country
 
     # --- Amount atoms (total, subtotal) ---
     amount_atoms = _parse_amount_atoms(document_id, raw, currency)
     result.atoms.extend(amount_atoms)
+
+    # --- Printed tip on a card slip ("(104.50 + 10.45 Tip)", "TIP EUR6.55") ---
+    if _infer_bundle_type(raw) == BundleType.PAYMENT_RECORD:
+        tip = printed_tip(raw_text)
+        if tip is not None:
+            result.atoms.append(
+                Atom(
+                    id=str(uuid4()),
+                    document_id=document_id,
+                    atom_type=AtomType.AMOUNT,
+                    data={
+                        "semantic_type": "tip",
+                        "value": str(tip),
+                        "currency": currency,
+                    },
+                )
+            )
 
     # --- Tax atoms (document-level) ---
     tax_atom = _parse_document_tax_atom(document_id, raw, currency)
@@ -218,17 +252,18 @@ def _parse_single_bundle(document_id: str, raw: dict[str, Any]) -> AtomParseResu
         result.atoms.append(tax_atom)
 
     # --- Payment atom ---
-    payment_atom = _parse_payment_atom(document_id, raw, currency)
-    if payment_atom:
-        result.atoms.append(payment_atom)
+    result.atoms.extend(_parse_payment_atoms(document_id, raw, currency))
 
     # --- Item atoms (with full normalization) ---
     raw_items = raw.get("line_items") or raw.get("items") or []
-    for raw_item in raw_items:
+    for line_index, raw_item in enumerate(raw_items):
         item_atom = _parse_item_atom(
             document_id, raw_item, currency, doc_language, vat_mapping
         )
         if item_atom:
+            # The item's position in the YAML list, so a confirmed value can be
+            # written back to the right line (alibi/services/confirmed_fields.py).
+            item_atom.data["line_index"] = line_index
             result.atoms.append(item_atom)
 
     # --- Bundle formation ---
@@ -263,7 +298,7 @@ def _parse_statement(
     existing receipt/payment bundles naturally.
     """
     result = AtomParseResult()
-    currency = normalize_currency(raw.get("currency") or "EUR")
+    currency = document_currency(raw)
 
     for txn in transactions:
         bundle_atoms_list: list[BundleAtom] = []
@@ -411,7 +446,13 @@ def _parse_vendor_atom(document_id: str, raw: dict[str, Any]) -> Atom | None:
             val = raw.get(_issuer_fallback[field_name])
         if val:
             key = field_name.replace("vendor_", "")
-            data[key] = str(val).strip()
+            text = str(val).strip()
+            if key == "website" and "@" in text:
+                # An email address is not a website (it is not stored as one).
+                continue
+            if key == "address":
+                text = fold_mixed_script_tokens(text)
+            data[key] = text
 
     vat = raw.get("vendor_vat")
     if not vat and _is_invoice:
@@ -461,7 +502,7 @@ def _parse_datetime_atom(document_id: str, raw: dict[str, Any]) -> Atom | None:
     except ValueError, TypeError:
         pass  # Non-ISO date formats handled downstream
 
-    time_val = raw.get("time")
+    time_val = normalize_time_value(raw.get("time"))
     if time_val:
         data["value"] = f"{date_val} {time_val}"
 
@@ -529,16 +570,135 @@ def _parse_document_tax_atom(
     if tax_val is None:
         return None
 
+    # US tax is added on top of the subtotal: a sales tax with
+    # the printed rate, not a VAT.
+    sales_tax = str(raw.get("tax_type") or "").lower() == "sales_tax" or (
+        str(raw.get("country") or "") == "US"
+    )
+    data = {
+        "amount": str(tax_val),
+        "currency": currency,
+        "type": "sales_tax" if sales_tax else "VAT",
+    }
+    rate = _normalize_amount(raw.get("tax_rate"))
+    if rate is not None and rate > 0:
+        data["rate"] = str(rate)
     return Atom(
         id=str(uuid4()),
         document_id=document_id,
         atom_type=AtomType.TAX,
-        data={
-            "amount": str(tax_val),
-            "currency": currency,
-            "type": "VAT",
-        },
+        data=data,
     )
+
+
+_CARD_WORD = re.compile(
+    r"\b(?:VISA|MASTER\s*CARD|MC|AMEX|AMERICAN\s+EXPRESS|MAESTRO|DEBIT|CREDIT|"
+    r"CARD|CARTE|KARTE|ΚΑΡΤΑ|КАРТ[АОЫ]\w*)\b",
+    re.IGNORECASE,
+)
+_LINE_AMOUNT = re.compile(r"(?<![\d.,])(\d{1,6}[.,]\d{2})(?![\d])")
+
+
+def _prints_card_payment(raw_text: Any, total: Decimal) -> bool:
+    """A line of the document names a card and prints ``total`` on it
+    ("VISA : $34.31", "Credit Card 4.30"): the receipt says it was paid so."""
+    for line in str(raw_text or "").splitlines():
+        if not _CARD_WORD.search(line):
+            continue
+        for m in _LINE_AMOUNT.finditer(line):
+            try:
+                if Decimal(m.group(1).replace(",", ".")) == total:
+                    return True
+            except InvalidOperation:
+                continue
+    return False
+
+
+_CASH_METHOD = re.compile(
+    r"cash|налич|nakit|μετρητ|esp[eè]ces|bargeld|^bar$|efectivo|contanti",
+    re.IGNORECASE,
+)
+_CARD_METHOD = re.compile(
+    r"card|visa|master|^mc$|amex|debit|credit|charge|interac|карт|безнал|"
+    r"κάρτα|καρτα|kart|kredi|carte",
+    re.IGNORECASE,
+)
+
+
+_NOT_A_CARD = re.compile(r"gift|voucher|coupon|store\s*credit|loyalty", re.IGNORECASE)
+
+
+def split_payments(raw: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The cash and card parts of a bill paid both ways (the YAML ``payments``
+    list), or None. The parts must add up to the total and hold a cash part
+    and a non-cash part."""
+    parts = raw.get("payments")
+    total = _normalize_amount(raw.get("total"))
+    if not isinstance(parts, list) or len(parts) < 2 or total is None:
+        return None
+    clean: list[dict[str, Any]] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            return None
+        amount = _normalize_amount(part.get("amount"))
+        method = str(part.get("method") or "").strip().lower()
+        if amount is None or amount <= 0 or not method:
+            return None
+        clean.append({"method": method, "amount": amount})
+    if abs(sum(p["amount"] for p in clean) - total) > Decimal("0.02"):
+        return None
+    cash = [p for p in clean if _CASH_METHOD.search(p["method"])]
+    cards = [
+        p
+        for p in clean
+        if _CARD_METHOD.search(p["method"]) and not _NOT_A_CARD.search(p["method"])
+    ]
+    # One cash part and one card part (a gift card or a voucher is no card
+    # charge a slip could pay).
+    if len(cash) != 1 or len(cards) != 1 or len(clean) != 2:
+        return None
+    for p in clean:
+        p["method"] = "cash" if p is cash[0] else p["method"]
+    return clean
+
+
+def _parse_payment_atoms(
+    document_id: str, raw: dict[str, Any], currency: str
+) -> list[Atom]:
+    """One payment atom, or one per part of a cash-plus-card bill."""
+    parts = split_payments(raw)
+    if not parts:
+        single = _parse_payment_atom(document_id, raw, currency)
+        return [single] if single else []
+    atoms: list[Atom] = []
+    for part in parts:
+        data: dict[str, Any] = {
+            "method": part["method"],
+            "amount": str(part["amount"]),
+            "currency": currency,
+            "split": True,
+        }
+        if part["method"] != "cash":
+            for key, field_name in (
+                ("card_last4", "card_last4"),
+                ("auth_code", "authorization_code"),
+                ("card_type", "card_type"),
+                ("terminal_id", "terminal_id"),
+                ("merchant_id", "merchant_id"),
+                ("reference_number", "reference_number"),
+            ):
+                val = raw.get(field_name)
+                if val:
+                    data[key] = str(val).strip()
+        atoms.append(
+            Atom(
+                id=str(uuid4()),
+                document_id=document_id,
+                atom_type=AtomType.PAYMENT,
+                data=data,
+            )
+        )
+    return atoms
 
 
 def _parse_payment_atom(
@@ -547,7 +707,9 @@ def _parse_payment_atom(
     """Extract payment observation from raw data."""
     method = raw.get("payment_method")
     card_last4 = raw.get("card_last4")
-    auth_code = raw.get("authorization_code")
+    auth_code = raw.get("authorization_code") or printed_approval_code(
+        raw.get("raw_text")
+    )
     total = _normalize_amount(raw.get("total") or raw.get("amount"))
 
     # Need at least one payment-specific field
@@ -564,6 +726,8 @@ def _parse_payment_atom(
     if total is not None:
         data["amount"] = str(total)
         data["currency"] = currency
+        if _prints_card_payment(raw.get("raw_text"), total):
+            data["paid_line"] = True
 
     for field_name in (
         "card_type",
@@ -589,6 +753,63 @@ def _parse_payment_atom(
         atom_type=AtomType.PAYMENT,
         data=data,
     )
+
+
+_TIP_WORDS = r"(?:tip|gratuity|trinkgeld|pourboire|φιλοδώρημα|φιλοδωρημα|чаевые)"
+# viva.com: "(104.50 + 10.45 Tip)"
+_TIP_SUM = re.compile(
+    rf"\(\s*\d+[.,]\d{{2}}\s*\+\s*(\d+[.,]\d{{2}})\s*{_TIP_WORDS}\s*\)", re.IGNORECASE
+)
+# "TIP EUR6.55", "Tip Amount: €7.05", "TIP: EUR 0,00"
+# Bilingual "ΦΙΛΟΔΩΡΗΜΑ/TIP EUR5,00", "Чаевые (Руб): 350.00", "TIP: EUR 0,00"
+_TIP_LINE = re.compile(
+    rf"^\s*(?:[^\W\d_]+/)?{_TIP_WORDS}(?:\s+amount)?\s*(?:\([^)]*\))?\s*[:=]?\s*"
+    rf"(?:EUR|€|\$|USD|RUB|руб\.?|₽)?\s*(\d+[.,]\d{{2}})\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+_REFUND = re.compile(
+    r"\b(refund|reversal|void|επιστροφη|επιστροφή|ακυρωση|ακύρωση|возврат|отмена)\b",
+    re.IGNORECASE,
+)
+
+
+# JCC and other acquirers print the approval code on a line of its own:
+# "APPROVED 583375". Read only when the structuring step left the code empty.
+# Blanks only between the word and the digits: ``\s`` would read a number on the
+# next line (a card tail, a time) as the code.
+_APPROVED_LINE = re.compile(
+    r"^[ \t]*APPROVED[ \t]*:?[ \t]*(\d{4,8})[ \t]*$", re.IGNORECASE | re.M
+)
+
+
+def printed_approval_code(raw_text: str | None) -> str | None:
+    """The approval code a card slip prints as ``APPROVED <digits>``, else None."""
+    if not raw_text:
+        return None
+    m = _APPROVED_LINE.search(raw_text)
+    return m.group(1) if m and m.group(1).strip("0") else None
+
+
+def printed_tip(raw_text: str | None) -> Decimal | None:
+    """The tip a card slip prints: an amount, 0, or None when none is printed.
+
+    0 means "no tip" for certain: a printed zero tip, or a refund slip. It
+    vetoes the tip-by-difference rule in cloud formation.
+    """
+    if not raw_text:
+        return None
+    if _REFUND.search(raw_text):
+        return Decimal("0")
+    m = _TIP_SUM.search(raw_text) or _TIP_LINE.search(raw_text)
+    if not m:
+        return None
+    try:
+        tip = Decimal(m.group(1).replace(",", "."))
+    except InvalidOperation:
+        return None
+    return tip if tip > 0 else Decimal("0")
 
 
 def _parse_item_atom(
@@ -736,12 +957,78 @@ def _parse_item_atom(
                 val = val.strip().title()
             data[key] = val
 
+    # -- Fields a person confirmed (written back by confirmed_fields.py) --
+    confirmed = _parse_confirmed(raw_item, data, name)
+    if confirmed:
+        data["confirmed"] = confirmed
+
+    # -- A line a person removed (written back by confirmed_fields.py) --
+    # The atom stays, so the other lines keep their ``line_index``; collapse
+    # leaves it out of the fact.
+    if raw_item.get("excluded") is True:
+        data["excluded"] = True
+        reason = str(raw_item.get("excluded_reason") or "").strip()
+        if reason:
+            data["excluded_reason"] = reason
+
     return Atom(
         id=str(uuid4()),
         document_id=document_id,
         atom_type=AtomType.ITEM,
         data=data,
     )
+
+
+CONFIRMABLE_FIELDS = ("category_path", "comparable_name", "brand", "category")
+
+
+def _parse_confirmed(
+    raw_item: dict[str, Any], data: dict[str, Any], name: str
+) -> dict[str, Any]:
+    """The fields a person confirmed on this line, with their values.
+
+    A line item lists them in ``confirmed``. Only names in
+    ``CONFIRMABLE_FIELDS`` count. ``category_path`` must be a path of the
+    current taxonomy and ``comparable_name`` must not be blank, or the field
+    is dropped (with a warning) so an enrichment pass can fill it. ``brand``
+    and ``category`` take the line's own values, which may be blank: a person
+    can confirm that a line has no brand.
+    """
+    listed = raw_item.get("confirmed")
+    if not listed:
+        return {}
+    if isinstance(listed, str):
+        listed = [listed]
+    if not isinstance(listed, list):
+        logger.warning("Item %r: 'confirmed' is not a list, ignored", name)
+        return {}
+    from alibi.enrichment.taxonomy import normalize_path
+
+    out: dict[str, Any] = {}
+    for field_name in listed:
+        if field_name not in CONFIRMABLE_FIELDS:
+            logger.warning(
+                "Item %r: unknown confirmed field %r ignored", name, field_name
+            )
+        elif field_name == "category_path":
+            path = normalize_path(raw_item.get("category_path"))
+            if path:
+                out["category_path"] = path
+            else:
+                logger.warning(
+                    "Item %r: category_path %r is not in the taxonomy, not confirmed",
+                    name,
+                    raw_item.get("category_path"),
+                )
+        elif field_name == "comparable_name":
+            value = str(raw_item.get("comparable_name") or "").strip()
+            if value:
+                out["comparable_name"] = value
+            else:
+                logger.warning("Item %r: blank comparable_name, not confirmed", name)
+        else:
+            out[field_name] = data.get(field_name) or ""
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -789,6 +1076,28 @@ def _extract_unit_from_name(
 
     Returns (unit_raw, UnitType, cleaned_name, unit_quantity) or None.
     """
+    match = _FL_OZ_PATTERN.search(name)
+    if match:
+        count = Decimal(1)
+        head, tail = name[: match.start()], name[match.end() :]
+        pack = _PACK_PATTERN.search(head)
+        if pack:
+            count = Decimal(pack.group(1))
+            head = head[: pack.start()] + head[pack.end() :]
+        millilitres = (
+            Decimal(match.group(1).replace(",", ".")) * _ML_PER_FL_OZ * count
+        ).quantize(Decimal("0.1"))
+        clean = f"{head} {tail}".strip()
+        return "ml", UnitType.MILLILITER, clean or name, millilitres
+    fraction = _FRACTION_UNIT_PATTERN.search(name)
+    if fraction and int(fraction.group(2)) > 0:
+        unit_type = normalize_unit(fraction.group(3))
+        if unit_type != UnitType.OTHER:
+            size = (Decimal(fraction.group(1)) / Decimal(fraction.group(2))).quantize(
+                Decimal("0.001")
+            )
+            clean = f"{name[: fraction.start()]} {name[fraction.end() :]}".strip()
+            return fraction.group(3), unit_type, clean or name, size
     match = _NAME_UNIT_PATTERN.search(name)
     if match:
         qty_str = match.group(1).replace(",", ".")

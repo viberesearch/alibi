@@ -128,7 +128,7 @@ CREATE TABLE IF NOT EXISTS facts (
         'confirmed', 'partial', 'needs_review'
     )),
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-, vendor_key TEXT, country TEXT DEFAULT NULL, event_time TEXT DEFAULT NULL, eur_rate REAL DEFAULT NULL);
+, vendor_key TEXT, country TEXT DEFAULT NULL, event_time TEXT DEFAULT NULL, eur_rate REAL DEFAULT NULL, items_unreliable INTEGER NOT NULL DEFAULT 0);
 
 CREATE INDEX IF NOT EXISTS idx_facts_vendor ON facts(vendor);
 
@@ -201,29 +201,6 @@ CREATE INDEX IF NOT EXISTS idx_facts_event_date ON facts(event_date);
 CREATE INDEX IF NOT EXISTS idx_facts_type_date ON facts(fact_type, event_date);
 
 CREATE INDEX IF NOT EXISTS idx_fact_items_fact_category ON fact_items(fact_id, category);
-
-CREATE TABLE IF NOT EXISTS "identity_members" (
-    id TEXT PRIMARY KEY,
-    identity_id TEXT NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
-    member_type TEXT NOT NULL CHECK(member_type IN (
-        'name',
-        'normalized_name',
-        'vat_number',
-        'tax_id',
-        'vendor_key',
-        'barcode'
-    )),
-    value TEXT NOT NULL,
-    source TEXT DEFAULT 'user',
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(identity_id, member_type, value)
-);
-
-CREATE INDEX IF NOT EXISTS idx_identity_members_identity ON identity_members(identity_id);
-
-CREATE INDEX IF NOT EXISTS idx_identity_members_value ON identity_members(value);
-
-CREATE INDEX IF NOT EXISTS idx_identity_members_type_value ON identity_members(member_type, value);
 
 CREATE TABLE IF NOT EXISTS api_keys (
     id TEXT PRIMARY KEY,
@@ -460,6 +437,34 @@ CREATE TABLE IF NOT EXISTS exchange_rates (
     PRIMARY KEY (base, rate_date)
 );
 
+CREATE TABLE IF NOT EXISTS "identity_members" (
+    id TEXT PRIMARY KEY,
+    identity_id TEXT NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
+    member_type TEXT NOT NULL CHECK(member_type IN (
+        'name',
+        'normalized_name',
+        'legal_name',
+        'vat_number',
+        'tax_id',
+        'vendor_key',
+        'barcode'
+    )),
+    value TEXT NOT NULL,
+    source TEXT DEFAULT 'user',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(identity_id, member_type, value)
+);
+
+CREATE INDEX IF NOT EXISTS idx_identity_members_identity ON identity_members(identity_id);
+
+CREATE INDEX IF NOT EXISTS idx_identity_members_value ON identity_members(value);
+
+CREATE INDEX IF NOT EXISTS idx_identity_members_type_value ON identity_members(member_type, value);
+
+CREATE VIEW IF NOT EXISTS reliable_fact_items AS
+SELECT fi.* FROM fact_items fi
+WHERE fi.fact_id NOT IN (SELECT id FROM facts WHERE items_unreliable = 1);
+
 -- Record every applied migration so a fresh install is at head.
 INSERT OR IGNORE INTO schema_version (version) VALUES (1);
 INSERT OR IGNORE INTO schema_version (version) VALUES (2);
@@ -507,3 +512,5 @@ INSERT OR IGNORE INTO schema_version (version) VALUES (43);
 INSERT OR IGNORE INTO schema_version (version) VALUES (44);
 INSERT OR IGNORE INTO schema_version (version) VALUES (45);
 INSERT OR IGNORE INTO schema_version (version) VALUES (46);
+INSERT OR IGNORE INTO schema_version (version) VALUES (47);
+INSERT OR IGNORE INTO schema_version (version) VALUES (48);

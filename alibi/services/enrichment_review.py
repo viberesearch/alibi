@@ -46,7 +46,7 @@ def get_review_queue(
                fi.enrichment_confidence,
                fi.fact_id,
                f.vendor
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         JOIN facts f ON fi.fact_id = f.id
         WHERE fi.enrichment_source IS NOT NULL
           AND fi.enrichment_confidence IS NOT NULL
@@ -96,7 +96,23 @@ def confirm_enrichment(
             brand,
             category,
         )
+        _persist(db, {fact_item_id: ["brand", "category"]})
     return ok
+
+
+def _persist(db: DatabaseManager, fields_by_item: dict[str, list[str]]) -> None:
+    """Write the confirmation into the YAML; a failure leaves the DB change."""
+    from alibi.services.confirmed_fields import persist_confirmed
+
+    try:
+        report = persist_confirmed(db, fields_by_item)
+    except Exception:
+        logger.exception("Confirmed values not written to the YAML")
+        return
+    for item_id, reason in report.skipped:
+        logger.warning(
+            "Confirmed item %s not written to its YAML: %s", item_id[:8], reason
+        )
 
 
 def reject_enrichment(
@@ -116,7 +132,9 @@ def reject_enrichment(
     Returns:
         True if the item was found and updated, False if not found.
     """
-    row = db.fetchone("SELECT id FROM fact_items WHERE id = ?", (fact_item_id,))
+    row = db.fetchone(
+        "SELECT id FROM reliable_fact_items WHERE id = ?", (fact_item_id,)
+    )
     if not row:
         return False
 
@@ -157,7 +175,7 @@ def get_review_stats(
         SELECT enrichment_source,
                COUNT(*) AS count,
                AVG(enrichment_confidence) AS avg_confidence
-        FROM fact_items
+        FROM reliable_fact_items
         WHERE enrichment_source IS NOT NULL
         GROUP BY enrichment_source
         ORDER BY count DESC
@@ -169,7 +187,7 @@ def get_review_stats(
         """
         SELECT COUNT(*) AS total_enriched,
                AVG(enrichment_confidence) AS avg_confidence
-        FROM fact_items
+        FROM reliable_fact_items
         WHERE enrichment_source IS NOT NULL
         """,
         (),
@@ -178,7 +196,7 @@ def get_review_stats(
     pending_row = db.fetchone(
         """
         SELECT COUNT(*) AS pending_review
-        FROM fact_items
+        FROM reliable_fact_items
         WHERE enrichment_source IS NOT NULL
           AND enrichment_confidence IS NOT NULL
           AND enrichment_confidence < 0.8
@@ -248,7 +266,7 @@ def get_enrichment_trends(
         SELECT strftime('{strftime_fmt}', f.event_date) AS period,
                fi.enrichment_source,
                COUNT(*) AS count
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         JOIN facts f ON fi.fact_id = f.id
         WHERE {where}
         GROUP BY period, fi.enrichment_source
@@ -297,7 +315,7 @@ def get_vendor_coverage(
                SUM(CASE WHEN fi.enrichment_source IS NOT NULL THEN 1 ELSE 0 END)
                    AS enriched_items
         FROM facts f
-        JOIN fact_items fi ON fi.fact_id = f.id
+        JOIN reliable_fact_items fi ON fi.fact_id = f.id
         GROUP BY f.vendor, f.vendor_key
         ORDER BY total_items DESC
         LIMIT ?
@@ -318,7 +336,7 @@ def get_vendor_coverage(
                f.vendor_key,
                fi.enrichment_source,
                COUNT(*) AS count
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         JOIN facts f ON fi.fact_id = f.id
         WHERE fi.enrichment_source IS NOT NULL
         GROUP BY f.vendor, f.vendor_key, fi.enrichment_source

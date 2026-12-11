@@ -34,7 +34,7 @@ LINE_ITEM_SCHEMA: dict[str, Any] = {
         },
         "unit_price": {
             "type": ["number", "null"],
-            "description": "Price per unit including VAT (gross price as printed on receipt). Do NOT back-calculate net prices from VAT rate.",
+            "description": "Price per unit exactly as printed on the line: VAT-inclusive (gross) where the receipt includes VAT in its prices, pre-tax on a US receipt where sales tax is added at the bottom. Never back-calculate net prices from a VAT rate or add tax to a price.",
         },
         "total_price": {
             "type": ["number", "null"],

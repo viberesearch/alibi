@@ -90,6 +90,7 @@ class TestProcessSingle:
             data: bytes,
             filename: str,
             folder_context: FolderContext | None = None,
+            **_kw: Any,
         ) -> MagicMock:
             captured.append(folder_context)
             return mock_result
@@ -141,6 +142,7 @@ class TestProcessSingle:
             data: bytes,
             filename: str,
             folder_context: FolderContext | None = None,
+            **_kw: Any,
         ) -> MagicMock:
             captured.append(folder_context)
             return mock_result
@@ -206,6 +208,51 @@ class TestProcessBatch:
         assert isinstance(data, list)
         assert len(data) == 2
 
+    def test_process_batch_runs_one_trip_pass(self, client: TestClient) -> None:
+        """Files are stored without a pass each; one pass runs for the batch."""
+        mock_result = _make_mock_result()
+        with (
+            patch(
+                "alibi.api.routers.process.ingestion.process_bytes",
+                return_value=mock_result,
+            ) as process,
+            patch("alibi.api.routers.process.ingestion.refresh_trip_context") as trip,
+        ):
+            resp = client.post(
+                "/api/v1/process/batch",
+                files=[
+                    ("files", ("a.jpg", io.BytesIO(b"d1"), "image/jpeg")),
+                    ("files", ("b.jpg", io.BytesIO(b"d2"), "image/jpeg")),
+                ],
+            )
+
+        assert resp.status_code == 200
+        assert all(c.kwargs["trip_context"] is False for c in process.call_args_list)
+        trip.assert_called_once()
+        assert trip.call_args.args[1] == [mock_result, mock_result]
+
+    def test_aborted_batch_still_runs_the_pass(self, client: TestClient) -> None:
+        """Files stored before a rejected file get their trip-context pass."""
+        mock_result = _make_mock_result()
+        with (
+            patch(
+                "alibi.api.routers.process.ingestion.process_bytes",
+                return_value=mock_result,
+            ),
+            patch("alibi.api.routers.process.ingestion.refresh_trip_context") as trip,
+        ):
+            resp = client.post(
+                "/api/v1/process/batch",
+                files=[
+                    ("files", ("a.jpg", io.BytesIO(b"d1"), "image/jpeg")),
+                    ("files", ("b.exe", io.BytesIO(b"d2"), "application/x")),
+                ],
+            )
+
+        assert resp.status_code == 400
+        trip.assert_called_once()
+        assert trip.call_args.args[1] == [mock_result]
+
     def test_process_batch_with_type(self, client: TestClient) -> None:
         mock_result = _make_mock_result()
         captured: list[Any] = []
@@ -215,6 +262,7 @@ class TestProcessBatch:
             data: bytes,
             filename: str,
             folder_context: FolderContext | None = None,
+            **_kw: Any,
         ) -> MagicMock:
             captured.append(folder_context)
             return mock_result
@@ -282,6 +330,7 @@ class TestProcessGroup:
             db: Any,
             paths: Any,
             folder_context: FolderContext | None = None,
+            **_kw: Any,
         ) -> MagicMock:
             captured.append(folder_context)
             return mock_result
@@ -339,6 +388,7 @@ class TestProcessGroup:
             db: Any,
             paths: Any,
             folder_context: FolderContext | None = None,
+            **_kw: Any,
         ) -> MagicMock:
             captured.append(folder_context)
             return mock_result

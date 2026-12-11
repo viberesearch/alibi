@@ -357,6 +357,9 @@ def enrich_pending_categories(
     ``TAXONOMY_VERSION``. A line the model can't map to a valid path is marked
     with the current version and then skipped, so it is no longer re-sent every
     run; bumping ``taxonomy.TAXONOMY_VERSION`` makes such rows eligible again.
+    Rows stamped ``user_confirmed`` are never selected: a confirmed row with a
+    blank path would lose its stamp and legacy category to this pass (77
+    confirmed rows did on 2026-06-08).
 
     Args:
         db: Database manager.
@@ -384,13 +387,14 @@ def enrich_pending_categories(
     rows = db.fetchall(
         "SELECT DISTINCT fi.id, fi.name, fi.name_normalized, fi.comparable_name, "
         "       fi.brand, f.vendor "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         f"{doc_join}"
         "WHERE (fi.category_path IS NULL OR fi.category_path = '') "
         "AND (fi.category_taxonomy_version IS NULL "
         "     OR fi.category_taxonomy_version < ?) "
         "AND fi.name IS NOT NULL AND fi.name != '' "
+        "AND COALESCE(fi.enrichment_source, '') != 'user_confirmed' "
         f"{doc_filter}"
         "LIMIT ?",
         tuple(params),

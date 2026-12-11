@@ -344,7 +344,7 @@ def enrich_pending_states(
     rows = db.fetchall(
         "SELECT fi.id, fi.name, fi.comparable_name, fi.category, "
         "       fi.category_path, fi.attributes, f.vendor "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE fi.state_enriched IS NULL "
         "AND fi.comparable_name IS NOT NULL AND fi.comparable_name != '' "

@@ -324,11 +324,12 @@ def enrich_pending_comparable_names(
     rows = db.fetchall(
         "SELECT fi.id, fi.name, fi.name_normalized, fi.brand, "
         "       fi.category, fi.category_path, f.vendor "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE (fi.comparable_name IS NULL OR fi.comparable_name = '') "
         "AND fi.comparable_name_enriched IS NULL "
         "AND fi.name IS NOT NULL AND fi.name != '' "
+        "AND COALESCE(fi.enrichment_source, '') != 'user_confirmed' "
         "LIMIT ?",
         (limit,),
     )
@@ -372,7 +373,7 @@ def retidy_comparable_names(
         A TidyResult per rewritten row.
     """
     sql = (
-        "SELECT id, comparable_name FROM fact_items "
+        "SELECT id, comparable_name FROM reliable_fact_items "
         "WHERE comparable_name IS NOT NULL AND comparable_name != ''"
     )
     params: tuple[Any, ...] = ()

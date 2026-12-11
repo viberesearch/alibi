@@ -38,15 +38,14 @@ class Config(BaseSettings):
 
     # Ollama settings
     ollama_url: str = Field(default="http://127.0.0.1:11434")
-    # qwen4:35b-a3b replaced qwen3-vl:30b on 2026-12-05 (better on receipt photos, faster).
+    # qwen4:35b-a3b replaced qwen3-vl:30b on 2026-12-05 (owner; internal evaluation).
     ollama_model: str = Field(default="qwen4:35b-a3b")
     ollama_ocr_model: str = Field(default="glm-ocr")
     ollama_ocr_fallback_model: Optional[str] = Field(default=None)
     # Structuring model (Stage 3, OCR text -> schema JSON). qwen4:35b-a3b since
-    # 2026-12-05: on 40 real receipts it matched gemma4:12b-mlx on
-    # total/date/vendor/items and was about a third faster; categorisation
-    # 147 vs 133 of 173 exact, 0 vs 10 invalid paths. Needs ~25-28 GB and
-    # Ollama >= 0.40.21; set gemma4:12b-mlx (~8 GB) on a smaller machine.
+    # 2026-12-05 (owner): on 40 receipts of the 2026-11 batch it matched
+    # gemma4:12b-mlx on total/date/vendor/items and was about a third faster;
+    # categorisation 147 vs 133 of 173 exact, 0 vs 10 invalid paths (internal evaluation).
     # Needs "qwen4" in structurer._THINKING_CAPABLE_MODELS (think=false).
     # Before: gemma4:12b-mlx
     # (MLX/MTP engine, Ollama 0.31+) replaced plain gemma4:12b after a 6-receipt
@@ -74,7 +73,41 @@ class Config(BaseSettings):
     # must fit the context window.
     ollama_num_predict_escalated: int = Field(default=8192)
     ollama_num_ctx_escalated: int = Field(default=16384)
+    # Output cap for OCR / vision-JSON calls. Without it a vision model can
+    # fall into a repetition loop and generate until the HTTP timeout
+    # (observed: qwen3-vl:30b, 22k tokens in 10 min on one receipt).
+    ollama_ocr_num_predict: int = Field(default=4096)
     ocr_backend: str = Field(default="ollama")  # "ollama" or "doctr"
+    # Fallback OCR pass (ollama_ocr_fallback_model). Runs on the paper region
+    # cropped from the photo at a higher resolution than the primary pass:
+    # a 2026-11 bake-off on dense RU/KZ thermal receipts read 6/6 with
+    # qwen3-vl:30b at 1600px cropped vs 3/6 for glm-ocr at 1008px (the rest
+    # were "token repeat limit" aborts). The slower model needs a longer timeout.
+    # 2026-12-05: qwen4:35b-a3b read 52 vs 38 of 69 line items on 20 batch photos,
+    # 5x faster than qwen3-vl:30b; it is the recommended fallback model now.
+    ocr_fallback_max_dim: int = Field(default=1600)
+    ocr_fallback_timeout: float = Field(default=300.0)
+    # Tall receipts are read by the fallback model in tiles cut at blank rows:
+    # largest tile height as a multiple of its width, overlap share used where
+    # no blank row is found, and the crop aspect ratio (long side / short side)
+    # from which tiling starts.
+    ocr_tile_aspect: float = Field(default=1.6)
+    ocr_tile_overlap: float = Field(default=0.2)
+    ocr_tile_min_aspect: float = Field(default=2.0)
+    # Apple Vision OCR (macOS host, `uv sync --extra macos`). Runs before
+    # glm-ocr when available; the better reading per document becomes the
+    # main text and the other one cross-checks the total (see
+    # docs/APPLE_VISION_OCR.md). Ignored where Vision is unavailable.
+    apple_vision_enabled: bool = Field(default=True)
+    # Comma-separated VNRecognizeTextRequest languages, in priority order.
+    # Greek, Lithuanian and Kazakh are not supported by Vision. The list also
+    # decides which accented letters Vision is trusted with (ocr_select).
+    apple_vision_languages: str = Field(default="ru-RU,en-US,de-DE,tr-TR,pl-PL")
+    # Vision's reading must out-score glm-ocr's by more than this to win.
+    apple_vision_margin: float = Field(default=0.0)
+    # Added to the extraction confidence (capped at 1.0) when the other OCR
+    # reading also contains the extracted total.
+    apple_vision_agree_boost: float = Field(default=0.1)
     # Skip LLM (Stage 3) when parser confidence is at or above this threshold.
     # Set to 1.1 to never skip. Default 0.9 skips LLM for well-parsed receipts.
     skip_llm_threshold: float = Field(default=0.9)
@@ -193,6 +226,11 @@ class Config(BaseSettings):
     # MindsDB predictors
     mindsdb_enabled: bool = Field(default=False)
     mindsdb_url: str = Field(default="http://127.0.0.1:47334")
+
+    # Google Geocoding for map links that name a place without coordinates.
+    # Off by default: it sends the place name and address to Google.
+    geocode_enabled: bool = Field(default=False)
+    maps_api_key: Optional[str] = Field(default=None)
 
     # Gemini enrichment
     gemini_api_key: Optional[str] = Field(default=None)

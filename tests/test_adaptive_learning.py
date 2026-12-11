@@ -714,7 +714,7 @@ class TestPropagateToSiblings:
         mock_rows = []
         for row in sibling_rows:
             m = MagicMock()
-            m.__getitem__ = lambda self, k, r=row: r[k]
+            m.__getitem__ = lambda self, k, r=row: r.get(k)
             mock_rows.append(m)
         mock_db.fetchall.return_value = mock_rows
 
@@ -728,6 +728,7 @@ class TestPropagateToSiblings:
         siblings = [
             {"id": "item-2", "enrichment_source": None},
             {"id": "item-3", "enrichment_source": "openfoodfacts"},
+            {"id": "item-4", "enrichment_source": "llm_category"},
         ]
         mock_db = self._make_mock_db(siblings)
 
@@ -738,6 +739,7 @@ class TestPropagateToSiblings:
             {"brand": "Happy Cow", "category": "Dairy"},
         )
 
+        # item-3 carries a barcode-grade source and is left alone
         assert count == 2
 
     def test_returns_zero_when_no_siblings(self):

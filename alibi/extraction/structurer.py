@@ -224,53 +224,81 @@ def structure_ocr_text(
     # caller's own output contract, so constrain to it directly. Otherwise build
     # the doc extraction schema for the canonical extraction / correction path.
     # The global ``ollama_structured_output`` switch gates both.
+    doc_schema = False
     if response_format is None and (not emphasis_prompt or enforce_schema):
         try:
             response_format = get_extraction_json_schema(doc_type)
+            doc_schema = True
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Could not build extraction schema for %s: %s", doc_type, e)
     if not config.ollama_structured_output:
         response_format = None
+        doc_schema = False
 
-    result = _call_ollama_text(
-        ollama_url, model, prompt, timeout, response_format=response_format
-    )
-
-    # Per-document escalation: a large receipt can exhaust the output budget
-    # and return truncated, unparseable JSON. Ollama reports done_reason=="length"
-    # when generation was cut off at num_predict. Retry once with larger
-    # num_predict AND num_ctx (prompt + output must fit the context) and more
-    # time. Applies to the emphasis/correction path too.
-    if (
-        result.get("done_reason") == "length"
-        and config.ollama_num_predict_escalated > config.ollama_num_predict
-    ):
-        logger.warning(
-            "Structuring output truncated (done_reason=length, eval=%s); "
-            "retrying with num_predict=%d num_ctx=%d",
-            result.get("eval_count"),
-            config.ollama_num_predict_escalated,
-            config.ollama_num_ctx_escalated,
-        )
+    def _generate(fmt: dict[str, Any] | None) -> dict[str, Any]:
         result = _call_ollama_text(
-            ollama_url,
-            model,
-            prompt,
-            max(timeout, 300.0),
-            response_format=response_format,
-            num_predict=config.ollama_num_predict_escalated,
-            num_ctx=config.ollama_num_ctx_escalated,
+            ollama_url, model, prompt, timeout, response_format=fmt
         )
 
-    if "error" in result:
-        raise VisionExtractionError(f"Structure error: {result['error']}")
+        # Per-document escalation: a large receipt can exhaust the output
+        # budget and return truncated, unparseable JSON. Ollama reports
+        # done_reason=="length" when generation was cut off at num_predict.
+        # Retry once with larger num_predict AND num_ctx (prompt + output must
+        # fit the context) and more time. Applies to the emphasis/correction
+        # path too.
+        if (
+            result.get("done_reason") == "length"
+            and config.ollama_num_predict_escalated > config.ollama_num_predict
+        ):
+            logger.warning(
+                "Structuring output truncated (done_reason=length, eval=%s); "
+                "retrying with num_predict=%d num_ctx=%d",
+                result.get("eval_count"),
+                config.ollama_num_predict_escalated,
+                config.ollama_num_ctx_escalated,
+            )
+            result = _call_ollama_text(
+                ollama_url,
+                model,
+                prompt,
+                max(timeout, 300.0),
+                response_format=fmt,
+                num_predict=config.ollama_num_predict_escalated,
+                num_ctx=config.ollama_num_ctx_escalated,
+            )
 
-    if "response" not in result:
-        raise VisionExtractionError(f"Unexpected structure response: {result}")
+        if "error" in result:
+            raise VisionExtractionError(f"Structure error: {result['error']}")
 
-    response_text = result["response"]
+        if "response" not in result:
+            raise VisionExtractionError(f"Unexpected structure response: {result}")
 
-    # Strip any leaked <think>...</think> blocks before JSON extraction
-    response_text = re.sub(r"<think>[\s\S]*?</think>", "", response_text).strip()
+        # Strip any leaked <think>...</think> blocks before JSON extraction
+        response_text = re.sub(
+            r"<think>[\s\S]*?</think>", "", result["response"]
+        ).strip()
+        logger.debug(
+            "LLM reply model=%s chars=%d: %s",
+            model,
+            len(response_text),
+            response_text[:4000],
+        )
+        return extract_json_from_response(response_text)
 
-    return extract_json_from_response(response_text)
+    extracted = _generate(response_format)
+
+    # Every field of the extraction schema is optional, so constrained
+    # decoding lets the model close the object at once: gemma4:12b-mlx
+    # returned "{}" after one token for documents it extracts fully without
+    # the schema. An empty object is never a valid extraction, so ask again
+    # unconstrained. Caller-supplied schemas (enrichment passes) keep their
+    # own contract and are not retried.
+    if not extracted and doc_schema:
+        logger.warning(
+            "Schema-constrained structuring returned an empty object "
+            "(model=%s); retrying without the schema",
+            model,
+        )
+        extracted = _generate(None)
+
+    return extracted

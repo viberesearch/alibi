@@ -1,5 +1,6 @@
 """Document processing pipeline."""
 
+import hashlib
 import logging
 import re
 import uuid
@@ -11,16 +12,26 @@ from typing import Any
 
 from alibi.config import get_config
 from alibi.atoms.parser import parse_extraction
-from alibi.clouds.collapse import try_collapse
+from alibi.clouds.review import collapse_cloud
 from alibi.clouds.formation import (
+    BundleSummary,
     add_bundle_to_cloud,
+    cloud_registry_ids,
+    cloud_tip,
     create_cloud_for_bundle,
     extract_bundle_summary,
     find_cloud_for_bundle,
+    find_split_tip_partner,
+    find_tipped_slip_for_receipt,
+    registry_identity_ids,
 )
 from alibi.db.connection import DatabaseManager
 from alibi.db import v2_store
+from alibi.extraction.fiscal_qr import find_fiscal_qr, reconcile_fiscal_qr
+from alibi.normalizers.dates import us_date_from_text
 from alibi.normalizers.jurisdiction import apply_jurisdiction
+from alibi.normalizers.tax_ids import eu_vat_valid
+from alibi.processing.trip_context import apply_trip_context
 from alibi.normalizers.units import init_unit_mappings
 from alibi.db.models import (
     BundleType,
@@ -43,10 +54,15 @@ from alibi.extraction.yaml_cache import (
     compute_yaml_hash,
     find_yaml_in_store,
     get_yaml_path,
+    yaml_belongs_to,
     read_yaml_cache,
     read_yaml_with_meta,
+    rewrite_yaml_file_hash,
+    rewrite_yaml_meta_values,
     write_yaml_cache,
 )
+from alibi.matching.same_document import compare as compare_readings
+from alibi.matching.same_document import has_enough_facts
 from alibi.matching.duplicates import (
     canonicalize_vendor,
     compute_file_hash,
@@ -60,6 +76,7 @@ from alibi.extraction.templates import (
     detect_pos_provider,
     ensure_pos_identity,
     find_template_for_vendor,
+    identity_holds_registration,
     load_vendor_details,
     load_vendor_template,
     merge_template,
@@ -116,6 +133,14 @@ ARTIFACT_TO_RECORD_TYPE: dict[DocumentType, RecordType] = {
 }
 
 
+def _is_pdf(path: Path) -> bool:
+    return path.suffix.lower() == ".pdf"
+
+
+class _RebuildFailed(Exception):
+    """A re-ingest's rebuild stored no document; its transaction is undone."""
+
+
 @dataclass
 class ProcessingResult:
     """Result of processing a document."""
@@ -132,6 +157,9 @@ class ProcessingResult:
     record_type: RecordType | None = None
     source: str | None = None  # Entry point provenance
     user_id: str | None = None  # User who submitted the document
+    # The file was moved: the document's path was updated in place, nothing
+    # was rebuilt (see ``ProcessingPipeline._relocate_document``).
+    relocated: bool = False
 
 
 @dataclass
@@ -143,6 +171,9 @@ class _ExtractionMeta:
     pipeline_type: str = "two_stage"
     parser_confidence: float | None = None
     parser_gaps: list[str] | None = None
+    ocr_model: str | None = None  # engine that produced the kept OCR text
+    ocr_route: str | None = None  # how it was read (primary, apple_vision, ...)
+    ocr_cross_check: str | None = None  # "agree" / "disagree" / "partial"
 
 
 class ProcessingPipeline:
@@ -277,9 +308,44 @@ class ProcessingPipeline:
         r"^\W*(?:TOPLAM|ARA\s*TOPLAM|TUTAR|KDV|TOTAL|SUB\s*-?\s*TOTAL|TAX|VAT|"
         r"NAKIT|KRED[İI]|CASH|CHANGE|BALANCE|"
         r"ИТОГО|ИТОГ|ВСЕГО|СУММА|НДС|НАЛИЧНЫЕ|СДАЧА|ОПЛАТА|ПЛАТЕЖ|КАРТА|"
-        r"КОМИССИЯ)\b",
+        r"КОМИССИЯ|T\.?\s*G[İI]DA)\b",
         re.IGNORECASE,
     )
+
+    # The amount rows of a card slip read as products by the structuring step:
+    # "Amount", "Tip Amount", "Sale Amount". Whole name only, so a product that
+    # merely starts with the word stays real. Not junk by name alone: a one-line
+    # receipt (parking, a donation) can name its only row "Amount", so the rows
+    # count as junk only on a document that is a slip (see ``_is_slip_junk_name``
+    # and ``_looks_like_payment_confirmation``).
+    _SLIP_AMOUNT_LABEL_RE = re.compile(
+        r"^\W*(?:(?:sale|total|tip|base|net|gross)\s+)?amount\W*$", re.IGNORECASE
+    )
+
+    # Text only a card terminal slip prints: an approval or authorisation line,
+    # a copy marker, a retrieval reference, the chip application id.
+    _SLIP_EVIDENCE_RE = re.compile(
+        r"\bAPPROVED\b|\bAUTH(?:ORI[SZ]ATION)?\b|\b(?:MERCHANT|CUSTOMER|"
+        r"CARDHOLDER)\s+COPY\b|\bRRN\b|\bAID\s*:|\bTERMINAL\b",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _is_slip_amount_label(name: str) -> bool:
+        return bool(
+            ProcessingPipeline._SLIP_AMOUNT_LABEL_RE.match((name or "").strip())
+        )
+
+    @staticmethod
+    def _has_slip_evidence(extracted_data: dict[str, Any]) -> bool:
+        """Whether the extraction carries what only a card slip prints."""
+        return bool(
+            extracted_data.get("authorization_code")
+            or extracted_data.get("terminal_id")
+            or ProcessingPipeline._SLIP_EVIDENCE_RE.search(
+                extracted_data.get("raw_text") or ""
+            )
+        )
 
     # Bank / terminal / card-network markers (matched ANYWHERE in the name).
     # Real product names virtually never contain these, so an item like
@@ -305,6 +371,25 @@ class ProcessingPipeline:
         re.IGNORECASE,
     )
 
+    # "Оплата парковки", "Платёж за услугу": a service named after the
+    # payment word. Card-slip labels ("Оплата картой", "Оплата покупки",
+    # "Платеж за товары и услуги") and anything with digits stay junk.
+    _SERVICE_PAYMENT_RE = re.compile(
+        r"^\W*(?:оплата|плат[её]ж)\s+(?:за\s+)?(?![^\d]*(?:карт|налич|терминал|"
+        r"операци|покупк|товар|заказ|чек|банк|кредит))[^\W\d_]{4,}[^\d]*$",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _is_slip_junk_name(name: str) -> bool:
+        """Junk name on a card slip, sparing a one-word service payment."""
+        n = (name or "").strip()
+        if ProcessingPipeline._is_slip_amount_label(n):
+            return True
+        return ProcessingPipeline._is_junk_item(n) and not (
+            ProcessingPipeline._SERVICE_PAYMENT_RE.match(n)
+        )
+
     @staticmethod
     def _is_junk_item(name: str) -> bool:
         """True if a line-item name is a card-slip / summary artifact, not a product.
@@ -324,7 +409,11 @@ class ProcessingPipeline:
             return True
         if n.rstrip().endswith("*"):  # Turkish terminal-slip tax/total lines
             return True
-        if len(n) > 50:  # whole bank slip dumped into one "item"
+        # A whole bank slip dumped into one "item": long and carrying several
+        # long number runs (card, terminal, RRN, merchant ids). Length alone is
+        # no signal: Russian names and bilingual Kazakh "KZ / RU" names often
+        # run past 50 characters.
+        if len(n) > 50 and len(re.findall(r"\d{6,}", n)) >= 2:
             return True
         # No run of real letters (e.g. "*2.", "* *") -> not a product name
         if not re.search(r"[^\W\d_]{3,}", n):
@@ -348,12 +437,21 @@ class ProcessingPipeline:
             return False
 
         line_items = extracted_data.get("line_items") or []
+        names = [
+            item.get("name") or item.get("description") or "" for item in line_items
+        ]
+        # Amount rows are slip artifacts when the document shows slip markers or
+        # has several of them ("Amount", "Tip Amount"); a lone "Amount" row on
+        # a receipt with only card details is the purchase itself.
+        amount_rows = sum(ProcessingPipeline._is_slip_amount_label(n) for n in names)
+        amounts_are_junk = amount_rows >= 2 or (
+            amount_rows > 0 and ProcessingPipeline._has_slip_evidence(extracted_data)
+        )
         real_items = [
-            item
-            for item in line_items
-            if not ProcessingPipeline._is_junk_item(
-                item.get("name") or item.get("description") or ""
-            )
+            n
+            for n in names
+            if not ProcessingPipeline._is_junk_item(n)
+            and not (amounts_are_junk and ProcessingPipeline._is_slip_amount_label(n))
         ]
         if real_items:
             return False
@@ -447,6 +545,13 @@ class ProcessingPipeline:
             ]
         )
 
+    @staticmethod
+    def _extraction_failed(path: Path, reason: str | None) -> ProcessingResult:
+        """Build the error result for a document that yielded no extraction."""
+        message = f"Extraction failed: {reason or 'no data extracted'}"
+        logger.error(f"{message} ({path})")
+        return ProcessingResult(success=False, file_path=path, error=message)
+
     def _extract_document(
         self,
         file_path: Path,
@@ -483,11 +588,14 @@ class ProcessingPipeline:
             )
 
     @staticmethod
-    def _extract_dates_from_text(raw_text: str) -> list[date]:
+    def _extract_dates_from_text(
+        raw_text: str, month_first: bool = False
+    ) -> list[date]:
         """Extract all plausible date values from raw text.
 
         Finds date-like patterns (DD/MM/YYYY, DD.MM.YYYY, YYYY-MM-DD)
-        and returns parsed date objects.
+        and returns parsed date objects. ``month_first`` reads the slash
+        patterns as MM/DD (a US document).
         """
         import re
 
@@ -495,6 +603,8 @@ class ProcessingPipeline:
             (r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", "dmy"),
             (r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b", "dmy"),
             (r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", "ymd"),
+            # Two-digit year (RU/KZ fiscal receipts: "10.07.26 17:30").
+            (r"(?<![\d.])(\d{1,2})\.(\d{1,2})\.(\d{2})(?![\d.])", "dmy2"),
         ]
 
         dates: list[date] = []
@@ -506,6 +616,14 @@ class ProcessingPipeline:
                             int(match.group(1)),
                             int(match.group(2)),
                             int(match.group(3)),
+                        )
+                        if month_first and "/" in match.group(0):
+                            d, m = m, d
+                    elif fmt == "dmy2":
+                        d, m, y = (
+                            int(match.group(1)),
+                            int(match.group(2)),
+                            2000 + int(match.group(3)),
                         )
                     else:  # ymd
                         y, m, d = (
@@ -520,7 +638,11 @@ class ProcessingPipeline:
         return dates
 
     def _validate_date(
-        self, parsed_date: date | None, raw_text: str | None
+        self,
+        parsed_date: date | None,
+        raw_text: str | None,
+        correct_from_raw_text: bool = True,
+        month_first: bool = False,
     ) -> date | None:
         """Validate and correct an LLM-extracted date.
 
@@ -534,6 +656,11 @@ class ProcessingPipeline:
         misread like 2028) is never plausible even when it falls inside the
         two-year window -- and it breaks the historical FX lookup, which has no
         rate for a date that has not happened yet.
+
+        With ``correct_from_raw_text=False`` (a date read from an existing
+        ``.alibi.yaml``) only the sanity range applies: the date is never
+        swapped for one found in raw_text, because the YAML may have been
+        corrected by hand against the photo.
         """
         if parsed_date is None:
             return None
@@ -548,10 +675,10 @@ class ProcessingPipeline:
             parsed_date - today
         ).days <= future_skew_days
 
-        if not raw_text:
+        if not raw_text or not correct_from_raw_text:
             return parsed_date if date_sane else None
 
-        raw_dates = self._extract_dates_from_text(raw_text)
+        raw_dates = self._extract_dates_from_text(raw_text, month_first)
         if not raw_dates:
             return parsed_date if date_sane else None
 
@@ -642,6 +769,9 @@ class ProcessingPipeline:
             )
             doc_type = DocumentType.PAYMENT_CONFIRMATION
 
+        if doc_type == DocumentType.PAYMENT_CONFIRMATION:
+            self._clear_slip_junk_items(extracted_data)
+
         if doc_type == DocumentType.INVOICE and self._looks_like_statement(
             extracted_data
         ):
@@ -663,6 +793,28 @@ class ProcessingPipeline:
 
         extracted_data["document_type"] = self._type_to_str(doc_type)
         return doc_type
+
+    @staticmethod
+    def _clear_slip_junk_items(extracted_data: dict[str, Any]) -> None:
+        """Drop the line items of a card slip when every one is junk.
+
+        A slip has no basket. Its parsed "items" are the commission line, the
+        amount row or a bank-text blob ("Комиссия за операцию", "Сумма (Руб)"):
+        left in the YAML they become item atoms that compete with the real
+        basket in the fact. A slip with one real item (a one-line purchase, a
+        tip) is left alone.
+        """
+        items = extracted_data.get("line_items") or []
+        if items and all(
+            ProcessingPipeline._is_slip_junk_name(
+                i.get("name") or i.get("description") or ""
+                if isinstance(i, dict)
+                else ""
+            )
+            for i in items
+        ):
+            logger.info("Card slip: dropped %d junk line item(s)", len(items))
+            extracted_data["line_items"] = []
 
     @staticmethod
     def _fill_vendor_gaps(
@@ -693,6 +845,22 @@ class ProcessingPipeline:
             extracted_data.setdefault("vendor_map_url", vc.locations[0].map_url)
 
     @staticmethod
+    def _attach_fiscal_qr(extracted_data: dict[str, Any], file_path: Path) -> None:
+        """Decode a fiscal QR code from the image into ``fiscal_qr`` (if any)."""
+        if "fiscal_qr" in extracted_data or not is_image_file(file_path):
+            return
+        try:
+            qr = find_fiscal_qr(file_path)
+        except Exception:  # QR decoding is best-effort, never fatal
+            logger.debug("Fiscal QR lookup failed for %s", file_path, exc_info=True)
+            return
+        if qr is not None:
+            extracted_data["fiscal_qr"] = qr.to_dict()
+            logger.info(
+                "Fiscal QR (%s): total=%s ts=%s", qr.country, qr.total, qr.timestamp
+            )
+
+    @staticmethod
     def _fill_locale_gaps(
         extracted_data: dict[str, Any], folder_context: FolderContext | None
     ) -> None:
@@ -706,11 +874,35 @@ class ProcessingPipeline:
         """
         if not extracted_data:
             return
+        # A fiscal QR's total/date are authoritative; reconcile before the
+        # jurisdiction step, which also reads the QR's country.
+        reconcile_fiscal_qr(extracted_data)
         ic = folder_context.inbox_config if folder_context else None
         default_country = ic.default_country if ic else None
         apply_jurisdiction(extracted_data, default_country=default_country)
         if ic and ic.default_currency:
             extracted_data.setdefault("currency", ic.default_currency)
+        # The USA has no VAT number: a model that read an EIN into the VAT
+        # field gets it moved to the tax id (evidence, never a VAT).
+        if extracted_data.get("country") == "US":
+            for vat_key, tax_key in (
+                ("vendor_vat", "vendor_tax_id"),
+                ("issuer_vat", "issuer_tax_id"),
+            ):
+                vat = extracted_data.get(vat_key)
+                if vat and not eu_vat_valid(str(vat)):
+                    extracted_data.setdefault(tax_key, vat)
+                    extracted_data[vat_key] = None
+        # US tax is a sales tax added on top: record its type and printed rate
+        # for extractions the US parser did not make (a model's reading).
+        if extracted_data.get("country") == "US" and extracted_data.get("tax"):
+            extracted_data.setdefault("tax_type", "sales_tax")
+            if not extracted_data.get("tax_rate") and extracted_data.get("raw_text"):
+                from alibi.extraction.us_receipt import us_tax_rate
+
+                rate = us_tax_rate(str(extracted_data["raw_text"]))
+                if rate is not None:
+                    extracted_data["tax_rate"] = rate
 
         # Drop non-item pollution (totals, VAT-analysis rows, payment/footer,
         # bare 'N x' multipliers) that inflates cross-validation. Applied here
@@ -727,11 +919,13 @@ class ProcessingPipeline:
     def _disambiguate_date(
         extracted_data: dict[str, Any], file_path: Path | None
     ) -> None:
-        """Resolve ambiguous DD/MM vs MM/DD dates using file metadata.
+        """Resolve ambiguous DD/MM vs MM/DD dates.
 
-        Uses file modification date as a proximity reference.  A document
-        photographed/uploaded in March with a date reading "03/05/2026"
-        is more likely March 5 than May 3 (two months in the future).
+        The document's country convention decides first (day-first outside
+        the US). Only when the country is unknown or mixed (CA) does the file
+        modification date serve as a proximity reference: a document
+        photographed in March with a date reading "03/05/2026" is more likely
+        March 5 than May 3.
         Only acts on genuinely ambiguous numeric raw dates -- ISO and
         month-name formats pass through untouched (see disambiguate_date).
         """
@@ -756,11 +950,18 @@ class ProcessingPipeline:
             except OSError, ValueError:
                 pass
 
+        # The country's printed convention outranks the file date. A folder
+        # default is only a guess, so it does not count.
+        country = None
+        if extracted_data.get("country_basis") != "folder":
+            country = extracted_data.get("country")
+
         fixed = disambiguate_date(
             parsed,
             str(raw_date),
             reference_date=date.today(),
             file_date=file_date,
+            country=str(country) if country else None,
         )
 
         if fixed != parsed:
@@ -773,7 +974,10 @@ class ProcessingPipeline:
             extracted_data["date"] = fixed.isoformat()
 
     def _validate_extracted_date(
-        self, extracted_data: dict[str, Any], ocr_text: str | None
+        self,
+        extracted_data: dict[str, Any],
+        ocr_text: str | None,
+        from_yaml: bool = False,
     ) -> None:
         """Sanity-check the extracted transaction date in place.
 
@@ -805,7 +1009,16 @@ class ProcessingPipeline:
             extracted_data["_date_unparseable"] = str(raw)
             extracted_data["_cv_needs_review"] = True
             return
-        validated = self._validate_date(parsed, ocr_text)
+        us = extracted_data.get("country") == "US"
+        if us and not from_yaml and ocr_text:
+            parsed = us_date_from_text(parsed, ocr_text)
+            extracted_data["date"] = parsed.isoformat()
+        validated = self._validate_date(
+            parsed,
+            ocr_text,
+            correct_from_raw_text=not from_yaml,
+            month_first=us,
+        )
         if validated is None:
             logger.warning(
                 "Implausible date %s (outside +/-2yr, no raw-text match); "
@@ -823,7 +1036,10 @@ class ProcessingPipeline:
             extracted_data["date"] = validated.isoformat()
 
     def _strip_pipeline_meta(
-        self, extracted_data: dict[str, Any], file_path: Path | None = None
+        self,
+        extracted_data: dict[str, Any],
+        file_path: Path | None = None,
+        from_yaml: bool = False,
     ) -> _ExtractionMeta:
         """Pop pipeline metadata from extraction and run verification.
 
@@ -831,13 +1047,20 @@ class ProcessingPipeline:
         (fresh extraction, the cached-YAML branches, and document groups), so
         date disambiguation + validation both live here rather than in any
         one path.
+
+        ``from_yaml`` marks data read from an existing ``.alibi.yaml``: its
+        date is kept as written (range check only), never replaced by a
+        raw-text date.
         """
         ocr_text = extracted_data.get("raw_text")
         self._disambiguate_date(extracted_data, file_path)
-        self._validate_extracted_date(extracted_data, ocr_text)
+        self._validate_extracted_date(extracted_data, ocr_text, from_yaml=from_yaml)
         confidence = extracted_data.pop("_two_stage_confidence", None)
         pipeline_type = extracted_data.pop("_pipeline", "two_stage")
         p_confidence = extracted_data.pop("_parser_confidence", None)
+        ocr_model = extracted_data.pop("_ocr_model", None)
+        ocr_route = extracted_data.pop("_ocr_route", None)
+        ocr_cross_check = extracted_data.pop("_ocr_cross_check", None)
 
         if confidence is None:
             v_result = verify_extraction(extracted_data, ocr_text=ocr_text)
@@ -853,7 +1076,33 @@ class ProcessingPipeline:
             ocr_text=ocr_text,
             pipeline_type=pipeline_type,
             parser_confidence=p_confidence,
+            ocr_model=ocr_model,
+            ocr_route=ocr_route,
+            ocr_cross_check=ocr_cross_check,
         )
+
+    @staticmethod
+    def _missing_critical_fields(
+        extracted_data: dict[str, Any], doc_type: DocumentType
+    ) -> list[str]:
+        """Vendor, date and total that a receipt or invoice extraction lacks.
+
+        Other document types (payment slips, statements, warranties) carry no
+        vendor/date gate. Invoices name their fields ``issuer`` / ``issue_date``
+        / ``amount`` before normalisation.
+        """
+        if doc_type not in (DocumentType.RECEIPT, DocumentType.INVOICE):
+            return []
+        fields = {
+            "vendor": ("vendor", "issuer", "vendor_name"),
+            "date": ("date", "issue_date"),
+            "total": ("total", "amount"),
+        }
+        return [
+            name
+            for name, keys in fields.items()
+            if not any(extracted_data.get(k) for k in keys)
+        ]
 
     def _write_cache(
         self,
@@ -871,18 +1120,29 @@ class ProcessingPipeline:
         Returns the path to the written YAML file, or None on failure.
         """
         _CRITICAL_GAPS = {"vendor", "date", "total"}
-        low_confidence = meta.confidence is not None and meta.confidence < 0.5
-        critical_gaps = bool(
-            meta.parser_gaps and _CRITICAL_GAPS.intersection(meta.parser_gaps)
+        from alibi.extraction.ocr_select import REVIEW_CONFIDENCE
+
+        low_confidence = (
+            meta.confidence is not None and meta.confidence < REVIEW_CONFIDENCE
         )
-        needs_review = low_confidence or critical_gaps
+        gaps = meta.parser_gaps
+        if gaps is None:
+            gaps = self._missing_critical_fields(extracted_data, doc_type)
+        critical_gaps = bool(gaps and _CRITICAL_GAPS.intersection(gaps))
+        needs_review = (
+            low_confidence
+            or critical_gaps
+            or meta.ocr_cross_check in ("disagree", "partial")
+        )
 
         return write_yaml_cache(
             file_path,
             extracted_data,
             document_type=doc_type.value,
             is_group=is_group,
-            ocr_model=self.config.ollama_ocr_model,
+            ocr_model=meta.ocr_model or self.config.ollama_ocr_model,
+            ocr_route=meta.ocr_route,
+            ocr_cross_check=meta.ocr_cross_check,
             structure_model=self.config.ollama_structure_model,
             confidence=meta.confidence,
             ocr_text=meta.ocr_text,
@@ -919,19 +1179,28 @@ class ProcessingPipeline:
         # 1. Type overrides + heuristic reclassification
         doc_type = self._apply_type_overrides(doc_type, extracted_data)
 
+        # 1b. Fiscal QR (RU FNS / KZ OFD / AT RKSV): decoded once per image and
+        # stored in the YAML; _fill_locale_gaps reconciles total/date with it.
+        self._attach_fiscal_qr(extracted_data, file_path)
+
         # 2. Fill vendor gaps from folder context
         self._fill_vendor_gaps(extracted_data, folder_context)
         self._fill_locale_gaps(extracted_data, folder_context)
+        # 2b. Script/folder-only country -> the country of neighbouring facts.
+        apply_trip_context(db, extracted_data, label=Path(file_path).name)
 
         # 2a. Swap payment processor with actual merchant name; drop vendors
         # that are just the document's own heading ("Кассовый чек", "RECEIPT")
         from alibi.extraction.text_parser import (
             _swap_generic_title_vendor,
             _swap_processor_vendor,
+            mark_declined_transaction,
         )
 
         _swap_processor_vendor(extracted_data)
         _swap_generic_title_vendor(extracted_data)
+        if mark_declined_transaction(extracted_data):
+            logger.info("Declined card transaction: %s (no fact)", file_path.name)
 
         # 2.5. Item verification (Layer 1 + optional Layer 2)
         if extracted_data.get("line_items"):
@@ -1011,11 +1280,14 @@ class ProcessingPipeline:
         Finds the fact(s) created for the given document and re-attaches
         the saved annotations to them.
         """
-        from alibi.annotations.store import migrate_annotations_to_fact
+        from alibi.annotations.store import (
+            facts_for_annotations,
+            migrate_annotations_to_fact,
+        )
 
         # Find fact(s) for the newly created document
         facts = db.fetchall(
-            "SELECT f.id FROM facts f "
+            "SELECT f.id, f.cloud_id, f.total_amount, f.event_date FROM facts f "
             "JOIN clouds c ON f.cloud_id = c.id "
             "JOIN bundles b ON b.cloud_id = c.id "
             "WHERE b.document_id = ? "
@@ -1025,6 +1297,9 @@ class ProcessingPipeline:
         if not facts:
             return 0
 
+        # A document in several clouds has several facts: each takes only the
+        # annotations of the fact it replaces.
+        own = facts_for_annotations(saved_annotations, [dict(f) for f in facts])
         total_migrated = 0
         for fact_row in facts:
             fact_id = fact_row["id"]
@@ -1034,7 +1309,7 @@ class ProcessingPipeline:
             )
             item_dicts = [dict(i) for i in items]
             total_migrated += migrate_annotations_to_fact(
-                db, saved_annotations, fact_id, item_dicts
+                db, own[str(fact_id)], fact_id, item_dicts
             )
         return total_migrated
 
@@ -1050,6 +1325,7 @@ class ProcessingPipeline:
         is_group: bool = False,
         yaml_path: str | None = None,
         preserve_item_names: bool = False,
+        dedup_by_hash: bool = True,
     ) -> ProcessingResult:
         """Phase B: ingest extracted data into DB from YAML.
 
@@ -1057,7 +1333,9 @@ class ProcessingPipeline:
         canonicalizes vendor, runs v2 pipeline. Shared by fresh ingest
         and corrections. Pass ``preserve_item_names=True`` on the correction
         paths (hand-edited YAML) so historical name passes cannot revert the
-        human's item-name fixes.
+        human's item-name fixes. ``dedup_by_hash=False`` stores a document
+        even when another one has the same file hash (a re-ingest rebuilds
+        the document it cleaned up).
         """
         # 1. Historical verification (cross-reference against DB)
         # NOTE: do NOT rewrite YAML — admin edits are preserved
@@ -1114,16 +1392,23 @@ class ProcessingPipeline:
                 extracted_data["vendor"] = canonical
                 logger.debug(f"Vendor canonicalized: {raw_vendor} -> {canonical}")
 
-        # 4. Compute yaml_hash for change detection
-        _uid = (folder_context.user_id if folder_context else None) or "system"
-        _doc_type_str = (
-            folder_context.doc_type.value
-            if folder_context and folder_context.doc_type
-            else doc_type.value
-        )
-        yaml_hash = compute_yaml_hash(
-            file_path, is_group, user_id=_uid, doc_type=_doc_type_str
-        )
+        # 4. Compute yaml_hash for change detection. Hash the YAML that was
+        # read when its path is known: a type override (e.g. receipt ->
+        # payment_confirmation) points the type folder away from where the
+        # YAML sits, which left the hash NULL.
+        yaml_hash: str | None = None
+        if yaml_path and Path(yaml_path).is_file():
+            yaml_hash = hashlib.sha256(Path(yaml_path).read_bytes()).hexdigest()
+        else:
+            _uid = (folder_context.user_id if folder_context else None) or "system"
+            _doc_type_str = (
+                folder_context.doc_type.value
+                if folder_context and folder_context.doc_type
+                else doc_type.value
+            )
+            yaml_hash = compute_yaml_hash(
+                file_path, is_group, user_id=_uid, doc_type=_doc_type_str
+            )
 
         # 4.5. Cross-validate item totals vs receipt total (Layer 3)
         if extracted_data.get("line_items"):
@@ -1135,7 +1420,12 @@ class ProcessingPipeline:
             cv_result = cross_validate_receipt(extracted_data)
             for w in cv_result.warnings:
                 logger.warning("Cross-validation: %s (%s)", w, file_path.name)
-            if cv_result.needs_review:
+            if cv_result.needs_review or cv_result.items_incomplete:
+                # Persisted with the document: a later join or re-collapse
+                # derives the fact's status from it (clouds.review), so a fact
+                # built from items that fall short of the total is not
+                # silently confirmed. The derivation drops the flag again when
+                # the fact's own items reconcile.
                 extracted_data["_cv_needs_review"] = True
             if cv_result.item_count_mismatch > 0:
                 extracted_data["_items_missing"] = cv_result.item_count_mismatch
@@ -1161,6 +1451,7 @@ class ProcessingPipeline:
                 yaml_hash=yaml_hash,
                 folder_context=folder_context,
                 yaml_path=yaml_path,
+                dedup_by_hash=dedup_by_hash,
             )
 
         logger.info(f"Processed: {file_path} -> {document_id}")
@@ -1211,7 +1502,7 @@ class ProcessingPipeline:
             self._fill_vendor_gaps(extracted_data, folder_context)
             self._fill_locale_gaps(extracted_data, folder_context)
             if extracted_data:
-                self._strip_pipeline_meta(extracted_data, file_path)
+                self._strip_pipeline_meta(extracted_data, file_path, from_yaml=True)
 
         return self._ingest_from_yaml(
             db,
@@ -1297,15 +1588,26 @@ class ProcessingPipeline:
                 else "unsorted"
             )
 
-            # 3. Phase A: ensure YAML exists
+            # 3. Phase A: ensure YAML exists. The YAML at the stem path must
+            # belong to this file: another photo with the same file name may
+            # have written it.
+            _found_yaml: Path | None = None
             yaml_result = read_yaml_with_meta(
                 file_path, user_id=_user_id, doc_type=_doc_type_str
             )
+            if yaml_result is not None:
+                if yaml_belongs_to(yaml_result[1], file_path, file_hash) is False:
+                    yaml_result = None
+                else:
+                    _found_yaml = get_yaml_path(
+                        file_path, user_id=_user_id, doc_type=_doc_type_str
+                    )
             # Fallback: YAML may live under a different doc_type
             # (written as "receipt" on first run, queried with "unsorted" now)
-            _found_yaml: Path | None = None
             if yaml_result is None:
-                _found_yaml = find_yaml_in_store(file_path, user_id=_user_id)
+                _found_yaml = find_yaml_in_store(
+                    file_path, user_id=_user_id, file_hash=file_hash
+                )
                 if _found_yaml is not None:
                     from alibi.extraction.yaml_cache import read_yaml_direct
 
@@ -1327,7 +1629,7 @@ class ProcessingPipeline:
                 self._fill_vendor_gaps(extracted_data, folder_context)
                 self._fill_locale_gaps(extracted_data, folder_context)
                 if extracted_data:
-                    self._strip_pipeline_meta(extracted_data, file_path)
+                    self._strip_pipeline_meta(extracted_data, file_path, from_yaml=True)
                 # Resolve yaml_path for the cached document
                 if _found_yaml is not None:
                     _yaml_path = str(_found_yaml)
@@ -1344,14 +1646,15 @@ class ProcessingPipeline:
                     skip_threshold = _FOLDER_ROUTED_SKIP_THRESHOLD.get(doc_type)
 
                 extracted_data = {}
+                _extraction_error: str | None = None
                 country = folder_context.country if folder_context else None
 
                 # Template learning: load hints from vendor/POS/location
                 _hints: ParserHints | None = None
                 _tpl_identity_id: str | None = None
+                _fc_vat: str | None = None
                 try:
                     _fc_vendor = folder_context.vendor_hint if folder_context else None
-                    _fc_vat: str | None = None
                     if folder_context and folder_context.vendor_config:
                         _fc_vat = folder_context.vendor_config.vat_number or None
                         if not _fc_vendor:
@@ -1394,6 +1697,7 @@ class ProcessingPipeline:
                         )
                 except (VisionExtractionError, PDFExtractionError) as e:
                     logger.warning(f"Extraction failed for {file_path}: {e}")
+                    _extraction_error = str(e) or type(e).__name__
                     if doc_type is None:
                         doc_type = DocumentType.RECEIPT
 
@@ -1435,8 +1739,19 @@ class ProcessingPipeline:
                                     _doc_type_for_bootstrap,
                                 )
 
-                        # Apply cached vendor details for known vendors
-                        elif _tpl_identity_id:
+                        # Known vendor's cached details: only for an identity
+                        # found through a registration (printed on the document
+                        # or set in the folder's vendor config). A name hint or
+                        # map coordinates only choose parser hints.
+                        elif _tpl_identity_id and identity_holds_registration(
+                            db,
+                            _tpl_identity_id,
+                            [
+                                extracted_data.get("vendor_vat"),
+                                extracted_data.get("vendor_tax_id"),
+                                _fc_vat,
+                            ],
+                        ):
                             _cached = load_vendor_details(db, _tpl_identity_id)
                             if _cached:
                                 extracted_data = apply_vendor_details(
@@ -1446,6 +1761,11 @@ class ProcessingPipeline:
                                 )
                     except Exception as e:
                         logger.debug(f"Template bootstrapping skipped: {e}")
+
+                # A failed extraction stores nothing: report it as an error
+                # instead of falling through to a "processed" empty document.
+                if not extracted_data:
+                    return self._extraction_failed(file_path, _extraction_error)
 
                 # Write YAML (Phase A) — may update doc_type via overrides
                 if extracted_data:
@@ -1467,11 +1787,15 @@ class ProcessingPipeline:
                         # Update doc_type_str after override
                         _doc_type_str = final_type
 
-            # 4. Duplicate / correction check
+            # 4. Duplicate / correction check, on the YAML that was read
             saved_annotations: list[dict[str, Any]] = []
-            yaml_hash = compute_yaml_hash(
-                file_path, user_id=_user_id, doc_type=_doc_type_str
-            )
+            yaml_hash: str | None
+            if _yaml_path and Path(_yaml_path).is_file():
+                yaml_hash = hashlib.sha256(Path(_yaml_path).read_bytes()).hexdigest()
+            else:
+                yaml_hash = compute_yaml_hash(
+                    file_path, user_id=_user_id, doc_type=_doc_type_str
+                )
             existing_doc = v2_store.get_document_by_hash(db, file_hash)
             if existing_doc:
                 stored_yaml_hash = existing_doc.get("yaml_hash")
@@ -1545,6 +1869,7 @@ class ProcessingPipeline:
         yaml_hash: str | None = None,
         yaml_path: str | None = None,
         folder_context: FolderContext | None = None,
+        dedup_by_hash: bool = True,
     ) -> str | None:
         """Run v2 atom-cloud-fact pipeline.
 
@@ -1561,7 +1886,9 @@ class ProcessingPipeline:
         created_doc_id: str | None = None
         try:
             # 8.1. Check if document already exists (dedup by hash)
-            existing_doc = v2_store.get_document_by_hash(db, file_hash)
+            existing_doc = (
+                v2_store.get_document_by_hash(db, file_hash) if dedup_by_hash else None
+            )
             if existing_doc:
                 logger.debug(f"V2: document already exists for {file_path.name}")
                 doc_id: str = existing_doc["id"]
@@ -1581,6 +1908,13 @@ class ProcessingPipeline:
             )
             v2_store.store_document(db, doc)
             created_doc_id = doc.id
+
+            # 8.2b. A declined card payment is kept as a document only: no
+            # atoms, bundle or fact, so it never counts as spend or merges
+            # with the approved retry.
+            if extracted_data.get("transaction_status") == "declined":
+                logger.info(f"V2: declined transaction, no fact: {file_path.name}")
+                return doc.id
 
             # 8.3. Parse atoms + bundles from extraction
             parse_result = parse_extraction(doc.id, extracted_data)
@@ -1659,6 +1993,7 @@ class ProcessingPipeline:
                 vendor_key=new_summary.vendor_key,
                 vat_number=vat,
                 tax_id=tid,
+                legal_name=new_summary.vendor_legal_name,
                 source="extraction",
             )
             new_summary.identity_id = identity_id
@@ -1786,8 +2121,29 @@ class ProcessingPipeline:
         existing_raw = v2_store.get_bundle_summaries_for_vendor(
             db,
             vendor_key=new_summary.vendor_key,
-            vendor_name=new_summary.vendor_normalized,
+            vendor_name=new_summary.vendor,
+            vendor_legal_name=new_summary.vendor_legal_name,
         )
+        # Tip matching compares a card slip with the day's receipts (and a
+        # receipt with the day's slips) whatever names they print.
+        if new_summary.event_date is not None and new_summary.bundle_type in (
+            BundleType.BASKET,
+            BundleType.INVOICE,
+            BundleType.PAYMENT_RECORD,
+        ):
+            partner_types = (
+                ("basket", "invoice")
+                if new_summary.bundle_type == BundleType.PAYMENT_RECORD
+                else ("payment_record",)
+            )
+            seen_ids = {b["bundle_id"] for b in existing_raw}
+            existing_raw = list(existing_raw) + [
+                b
+                for b in v2_store.get_bundle_summaries_on_date(
+                    db, new_summary.event_date.isoformat(), partner_types
+                )
+                if b["bundle_id"] not in seen_ids
+            ]
         existing_summaries = [
             extract_bundle_summary(
                 b["bundle_id"],
@@ -1799,6 +2155,10 @@ class ProcessingPipeline:
             if b["bundle_id"] != bundle_id
         ]
 
+        # Exact registry identities (merged terminal labels pair with the
+        # company's receipts; see BundleSummary.registry_identity_id).
+        registry_identity_ids(db, [new_summary, *existing_summaries])
+
         # Enrich existing summaries with location data from annotations
         cloud_ids_with_summaries = {
             s.cloud_id for s in existing_summaries if s.cloud_id
@@ -1809,7 +2169,17 @@ class ProcessingPipeline:
                 if s.cloud_id and s.cloud_id in cloud_locs:
                     s.lat, s.lng = cloud_locs[s.cloud_id]
 
-        match_result = find_cloud_for_bundle(new_summary, existing_summaries)
+        def _cloud_members(cid: str) -> list[BundleSummary]:
+            return [
+                extract_bundle_summary(
+                    b["bundle_id"], BundleType(b["bundle_type"]), b["atoms"], cid
+                )
+                for b in v2_store.get_cloud_bundle_data(db, cid)
+            ]
+
+        match_result = find_cloud_for_bundle(
+            new_summary, existing_summaries, cloud_members=_cloud_members
+        )
 
         if match_result.is_new_cloud:
             cloud, cloud_bundle = create_cloud_for_bundle(bundle_id)
@@ -1829,6 +2199,61 @@ class ProcessingPipeline:
                 f"V2: bundle joined cloud {cloud_id[:8]} "
                 f"(confidence={match_result.confidence})"
             )
+            if match_result.tip is not None and match_result.tip_bundle_id:
+                v2_store.add_tip_atom(db, match_result.tip_bundle_id, match_result.tip)
+                logger.info(
+                    "V2: card slip pays the receipt plus a tip of %s", match_result.tip
+                )
+
+        # A tipped slip another shop's bill took earlier belongs to this
+        # receipt when it arrives (same registration, the tip explains it).
+        try:
+            new_summary.cloud_id = cloud_id
+            tipped = find_tipped_slip_for_receipt(
+                new_summary, cloud_id, existing_summaries, _cloud_members
+            )
+            if tipped is not None:
+                from alibi.clouds.correction import move_bundle
+
+                moved = move_bundle(db, tipped.bundle_id, cloud_id, learn=False)
+                logger.info(
+                    "V2: tipped slip %s moved to its own receipt's cloud %s (%s)",
+                    tipped.bundle_id[:8],
+                    cloud_id[:8],
+                    "ok" if moved.success else moved.error,
+                )
+        except Exception as e:
+            logger.warning(f"Tipped-slip re-pairing skipped: {e}")
+
+        # A bill and its tipped slip split over two clouds (each half joined a
+        # photo of itself first, as on a re-ingest) are one purchase again.
+        try:
+            partner = find_split_tip_partner(
+                new_summary, cloud_id, existing_summaries, _cloud_members
+            )
+            if partner is not None:
+                from alibi.clouds.correction import move_bundle
+
+                for member in _cloud_members(partner):
+                    moved = move_bundle(db, member.bundle_id, cloud_id, learn=False)
+                    logger.info(
+                        "V2: %s joins its tipped partner's cloud %s (%s)",
+                        member.bundle_id[:8],
+                        cloud_id[:8],
+                        "ok" if moved.success else moved.error,
+                    )
+        except Exception as e:
+            logger.warning(f"Split tip pairing skipped: {e}")
+
+        # The purchase lists its tip as an item, whatever order its documents
+        # arrived in (a re-ingested slip loses the Tip item atom it carried).
+        try:
+            tip = cloud_tip(_cloud_members(cloud_id))
+            if tip is not None:
+                v2_store.add_tip_atom(db, tip[1], tip[0])
+                logger.info("V2: cloud %s lists a tip of %s", cloud_id[:8], tip[0])
+        except Exception as e:
+            logger.warning(f"Tip item check skipped: {e}")
 
         # Delete existing fact before re-collapse (prevents duplicates
         # when a second document joins an already-collapsed cloud)
@@ -1837,23 +2262,11 @@ class ProcessingPipeline:
             v2_store.delete_fact(db, existing_fact["id"])
 
         # Try collapse
-        cloud_data = v2_store.get_cloud_bundle_data(db, cloud_id)
-        cloud_obj = Cloud(id=cloud_id, status=CloudStatus.FORMING)
-        collapse_result = try_collapse(cloud_obj, cloud_data)
+        # (canonical vendor key and review status are derived there from the
+        # whole cloud, the same as on every re-collapse)
+        collapse_result = collapse_cloud(db, cloud_id, identity_id=identity_id)
 
         if collapse_result.collapsed and collapse_result.fact:
-            # Use canonical vendor_key from identity if available
-            if identity_id:
-                from alibi.identities.matching import get_canonical_vendor_key
-
-                canonical_key = get_canonical_vendor_key(db, identity_id)
-                if canonical_key:
-                    collapse_result.fact.vendor_key = canonical_key
-            # Flag fact as needs_review when cross-validation found >50% mismatch
-            if extracted_data and extracted_data.get("_cv_needs_review"):
-                from alibi.db.models import FactStatus
-
-                collapse_result.fact.status = FactStatus.NEEDS_REVIEW
             for item in collapse_result.items:
                 item.fact_id = collapse_result.fact.id
             v2_store.store_fact(db, collapse_result.fact, collapse_result.items)
@@ -1977,17 +2390,30 @@ class ProcessingPipeline:
                 else "unsorted"
             )
 
-            # 3. Phase A: ensure YAML exists
+            # 3. Phase A: ensure YAML exists (and belongs to this group)
+            _found_grp_yaml: Path | None = None
             yaml_result = read_yaml_with_meta(
                 folder_path,
                 is_group=True,
                 user_id=_grp_user_id,
                 doc_type=_grp_doc_type_str,
             )
-            _found_grp_yaml: Path | None = None
+            if yaml_result is not None:
+                if yaml_belongs_to(yaml_result[1], folder_path, combined_hash) is False:
+                    yaml_result = None
+                else:
+                    _found_grp_yaml = get_yaml_path(
+                        folder_path,
+                        is_group=True,
+                        user_id=_grp_user_id,
+                        doc_type=_grp_doc_type_str,
+                    )
             if yaml_result is None:
                 _found_grp_yaml = find_yaml_in_store(
-                    folder_path, is_group=True, user_id=_grp_user_id
+                    folder_path,
+                    is_group=True,
+                    user_id=_grp_user_id,
+                    file_hash=combined_hash,
                 )
                 if _found_grp_yaml is not None:
                     from alibi.extraction.yaml_cache import read_yaml_direct
@@ -2007,7 +2433,9 @@ class ProcessingPipeline:
                 self._fill_vendor_gaps(extracted_data, folder_context)
                 self._fill_locale_gaps(extracted_data, folder_context)
                 if extracted_data:
-                    self._strip_pipeline_meta(extracted_data, folder_path)
+                    self._strip_pipeline_meta(
+                        extracted_data, folder_path, from_yaml=True
+                    )
                 # Resolve yaml_path for the cached document group
                 if _found_grp_yaml is not None:
                     _grp_yaml_path = str(_found_grp_yaml)
@@ -2022,6 +2450,7 @@ class ProcessingPipeline:
                         _grp_yaml_path = str(_cached_grp_yaml)
             else:
                 extracted_data = {}
+                _grp_extraction_error: str | None = None
                 image_files = [
                     f
                     for f in files
@@ -2078,6 +2507,10 @@ class ProcessingPipeline:
                             self._merge_extraction(extracted_data, extra)
                 except (VisionExtractionError, PDFExtractionError) as e:
                     logger.warning(f"Extraction failed for {folder_path}: {e}")
+                    _grp_extraction_error = str(e) or type(e).__name__
+
+                if not extracted_data:
+                    return self._extraction_failed(folder_path, _grp_extraction_error)
 
                 # Write YAML (Phase A) — may update doc_type via overrides
                 if extracted_data:
@@ -2100,14 +2533,20 @@ class ProcessingPipeline:
                         # Update doc_type_str after override
                         _grp_doc_type_str = final_type
 
-            # 4. Duplicate / correction check
+            # 4. Duplicate / correction check, on the YAML that was read
             saved_annotations_group: list[dict[str, Any]] = []
-            yaml_hash = compute_yaml_hash(
-                folder_path,
-                is_group=True,
-                user_id=_grp_user_id,
-                doc_type=_grp_doc_type_str,
-            )
+            yaml_hash: str | None
+            if _grp_yaml_path and Path(_grp_yaml_path).is_file():
+                yaml_hash = hashlib.sha256(
+                    Path(_grp_yaml_path).read_bytes()
+                ).hexdigest()
+            else:
+                yaml_hash = compute_yaml_hash(
+                    folder_path,
+                    is_group=True,
+                    user_id=_grp_user_id,
+                    doc_type=_grp_doc_type_str,
+                )
             existing_doc = v2_store.get_document_by_hash(db, combined_hash)
             if existing_doc:
                 stored_yaml_hash = existing_doc.get("yaml_hash")
@@ -2179,25 +2618,58 @@ class ProcessingPipeline:
         Returns:
             ProcessingResult with outcome
         """
-        yaml_result = read_yaml_with_meta(source_path, is_group)
-        if yaml_result is None:
-            # The document may have been ingested under a real user (not
-            # "system"): prefer the exact yaml_path stored on its DB record,
-            # then fall back to a store-wide search across all users.
-            from alibi.extraction.yaml_cache import read_yaml_direct
+        # The YAML recorded on the document comes first: it sits under the
+        # owner's user and type folders, while the default path and the
+        # store-wide search go by file stem, which another document can share.
+        from alibi.extraction.yaml_cache import read_yaml_direct
 
-            _doc = v2_store.get_document_by_path(db, str(source_path.resolve()))
-            if _doc is None:
-                _doc = v2_store.get_document_by_path(db, str(source_path))
-            _stored = (_doc or {}).get("yaml_path")
-            if _stored and Path(_stored).exists():
-                yaml_result = read_yaml_direct(Path(_stored))
-            if yaml_result is None:
-                _found = find_yaml_in_store(
-                    source_path, is_group=is_group, user_id=None
-                )
-                if _found is not None:
-                    yaml_result = read_yaml_direct(_found)
+        _doc = v2_store.get_document_by_path(db, str(source_path.resolve()))
+        if _doc is None:
+            _doc = v2_store.get_document_by_path(db, str(source_path))
+        _own_hash = (_doc or {}).get("file_hash")
+        _file_hash_now = (
+            compute_file_hash(source_path)
+            if not is_group and source_path.is_file()
+            else None
+        )
+        if not _own_hash:
+            _own_hash = _file_hash_now
+        # The YAML may already record the file's new hash: a re-ingest after a
+        # source change rewrites it, and a crash after that leaves the
+        # document with the old one.
+        _own_hashes = {h for h in (_own_hash, _file_hash_now) if h}
+
+        def _own(result: Any) -> Any:
+            # A YAML at a stem path may be another document's (same file name).
+            if result is None:
+                return None
+            verdicts = [
+                yaml_belongs_to(result[1], source_path, h)
+                for h in (_own_hashes or {None})
+            ]
+            if all(v is False for v in verdicts):
+                return None
+            return result
+
+        yaml_result = None
+        _read_from: Path | None = None
+        _stored = (_doc or {}).get("yaml_path")
+        if _stored and Path(_stored).exists():
+            yaml_result = _own(read_yaml_direct(Path(_stored)))
+            _read_from = Path(_stored)
+        if yaml_result is None:
+            yaml_result = _own(read_yaml_with_meta(source_path, is_group))
+            _read_from = get_yaml_path(source_path, is_group)
+        if yaml_result is None:
+            _found = find_yaml_in_store(
+                source_path,
+                is_group=is_group,
+                user_id=None,
+                file_hash=_own_hash,
+            )
+            if _found is not None:
+                yaml_result = read_yaml_direct(_found)
+                _read_from = _found
         if yaml_result is None:
             return ProcessingResult(
                 success=False,
@@ -2231,16 +2703,60 @@ class ProcessingPipeline:
         cached_type = extracted_data.get("document_type", "").lower()
         doc_type = STR_TO_ARTIFACT_TYPE.get(cached_type, DocumentType.RECEIPT)
 
-        # Clean up existing DB records
-        saved_annotations_reingest: list[dict[str, Any]] = []
         existing_doc = v2_store.get_document_by_hash(db, file_hash)
-        if existing_doc:
-            logger.info(f"Re-ingestion: cleaning up document {existing_doc['id'][:8]}")
-            cleanup_result = v2_store.cleanup_document(db, existing_doc["id"])
-            saved_annotations_reingest = cleanup_result.get("saved_annotations", [])
+        refusal = self._source_change_refusal(
+            _doc, existing_doc, file_hash, source_path, meta, extracted_data
+        )
+        if refusal:
+            logger.warning(f"Re-ingest of {source_path} refused: {refusal}")
+            return ProcessingResult(success=False, file_path=source_path, error=refusal)
+
+        if _doc is None and existing_doc is not None and not is_group:
+            # Same bytes, new path, old path gone: a moved file. The document
+            # keeps its facts, annotations and confirmed rows; only its path
+            # (and the YAML's recorded source) change. A YAML edited in the
+            # same go is applied by the rebuild below as usual.
+            relocated = self._relocate_document(
+                db, existing_doc, source_path, _read_from
+            )
+            if relocated is not None:
+                return relocated
+
+        to_clean = [existing_doc] if existing_doc else []
+        if _doc is not None:
+            # The document at this path is the one re-ingested. The hash
+            # lookup can miss it: two documents can share a file hash, and a
+            # source re-saved after its YAML was written leaves the document
+            # with the old hash (another picture or another document's file
+            # was refused above). Left in place it would sit beside the
+            # rebuilt one.
+            to_clean = [_doc]
+            existing_doc = _doc
+
+        # The YAML still records the old file hash; the rebuilt document
+        # records the new one. Bring the YAML in line, or the hash-first
+        # ownership check disowns it and later edits are never picked up.
+        # Done before Phase B, which hashes the YAML for change detection;
+        # undone below when the rebuild fails.
+        _meta_hash = meta.get("file_hash")
+        _rewrote_hash = False
+        if (
+            not is_group
+            and _read_from is not None
+            and _meta_hash
+            and _meta_hash != file_hash
+        ):
+            _rewrote_hash = rewrite_yaml_file_hash(_read_from, _meta_hash, file_hash)
 
         # Strip pipeline meta keys from extracted data
-        for key in ("_two_stage_confidence", "_pipeline", "_parser_confidence"):
+        for key in (
+            "_two_stage_confidence",
+            "_pipeline",
+            "_parser_confidence",
+            "_ocr_model",
+            "_ocr_route",
+            "_ocr_cross_check",
+        ):
             extracted_data.pop(key, None)
 
         # Preserve ownership and YAML linkage across the re-ingest — without
@@ -2254,26 +2770,235 @@ class ProcessingPipeline:
                     user_id=existing_doc.get("user_id"),
                 )
 
-        result = self._ingest_from_yaml(
-            db,
-            source_path,
-            file_hash,
-            perceptual_hash,
-            extracted_data,
-            doc_type,
-            folder_context=reingest_context,
-            is_group=is_group,
-            yaml_path=existing_doc.get("yaml_path") if existing_doc else None,
-            preserve_item_names=True,
-        )
+        # Cleanup, rebuild and annotation transfer commit together: a rebuild
+        # that fails or is interrupted leaves the old document, its facts and
+        # its annotations as they were.
+        try:
+            with db.atomic():
+                saved_annotations_reingest: list[dict[str, Any]] = []
+                for _old in to_clean:
+                    logger.info(f"Re-ingestion: cleaning up document {_old['id'][:8]}")
+                    cleanup_result = v2_store.cleanup_document(db, _old["id"])
+                    saved_annotations_reingest.extend(
+                        cleanup_result.get("saved_annotations", [])
+                    )
 
-        # Migrate annotations from old fact to new
-        if saved_annotations_reingest and result.success and result.document_id:
-            self._migrate_saved_annotations(
-                db, saved_annotations_reingest, result.document_id
+                result = self._ingest_from_yaml(
+                    db,
+                    source_path,
+                    file_hash,
+                    perceptual_hash,
+                    extracted_data,
+                    doc_type,
+                    folder_context=reingest_context,
+                    is_group=is_group,
+                    yaml_path=str(_read_from) if _read_from else None,
+                    preserve_item_names=True,
+                    dedup_by_hash=False,
+                )
+                if extracted_data and not result.document_id:
+                    raise _RebuildFailed()
+
+                # Migrate annotations from old fact to new
+                if saved_annotations_reingest and result.document_id:
+                    self._migrate_saved_annotations(
+                        db, saved_annotations_reingest, result.document_id
+                    )
+        except BaseException as e:
+            if _rewrote_hash and _read_from is not None and _meta_hash:
+                rewrite_yaml_file_hash(_read_from, file_hash, _meta_hash)
+            if not isinstance(e, _RebuildFailed):
+                raise
+            logger.warning(f"Re-ingest of {source_path} failed; nothing was changed")
+            return ProcessingResult(
+                success=False,
+                file_path=source_path,
+                error="the document could not be rebuilt from its YAML; the "
+                "old document was kept and nothing was changed",
             )
 
         return result
+
+    def _relocate_document(
+        self,
+        db: DatabaseManager,
+        doc: dict[str, Any],
+        source_path: Path,
+        yaml_path: Path | None,
+    ) -> ProcessingResult | None:
+        """Point a document at the new path of its moved file, in place.
+
+        Called when no document sits at ``source_path`` and the file's bytes
+        belong to ``doc`` whose own file is gone. Updates ``documents.file_path``
+        and the YAML's ``_meta.source`` / ``_meta.source_path``, then refreshes
+        the stored YAML hash (the rewrite changes the YAML's bytes), so the
+        change detection does not read the move as an edit. Nothing is deleted.
+
+        Returns None when the document must be rebuilt instead: its YAML is
+        unknown, was edited since it was ingested (the edit is what a re-ingest
+        applies) or cannot be rewritten.
+        """
+        if yaml_path is None or not yaml_path.is_file():
+            return None
+        try:
+            current_hash = hashlib.sha256(yaml_path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+        if not doc.get("yaml_hash") or doc["yaml_hash"] != current_hash:
+            return None
+
+        replaced = rewrite_yaml_meta_values(
+            yaml_path,
+            {
+                "source": str(source_path),
+                "source_path": str(source_path.resolve()),
+            },
+        )
+        if replaced is None:
+            return None
+        try:
+            new_yaml_hash = hashlib.sha256(yaml_path.read_bytes()).hexdigest()
+            with db.atomic():
+                db.execute(
+                    "UPDATE documents SET file_path = ?, yaml_hash = ?, "
+                    "yaml_path = ? WHERE id = ?",
+                    (str(source_path), new_yaml_hash, str(yaml_path), doc["id"]),
+                )
+        except BaseException:
+            if replaced:
+                rewrite_yaml_meta_values(yaml_path, replaced)
+            raise
+        logger.info(
+            f"Re-ingest: {doc.get('file_path')} moved to {source_path}; "
+            f"document {doc['id'][:8]} updated in place"
+        )
+        return ProcessingResult(
+            success=True,
+            file_path=source_path,
+            document_id=doc["id"],
+            relocated=True,
+        )
+
+    def _source_change_refusal(
+        self,
+        doc: dict[str, Any] | None,
+        hash_doc: dict[str, Any] | None,
+        file_hash: str,
+        source_path: Path,
+        meta: dict[str, Any],
+        extracted_data: dict[str, Any],
+    ) -> str | None:
+        """Why a re-ingest after the source file changed must not run, or None.
+
+        The YAML describes the file it was extracted from (the document at
+        this path, recorded with the old hash). Re-ingesting it under new
+        bytes is right for a re-save or another photo of the same document,
+        wrong when the file is now another document: the old extraction would
+        replace the document and the new picture would never be read.
+
+        Image hashes cannot tell these apart (on prod, hundreds of pairs of
+        different receipts are within dHash distance 2, and a crop or a
+        rotation moves a re-save further than that). The new picture is read
+        instead and compared with the stored reading of the original and the
+        YAML's total, date and time (``alibi.matching.same_document``).
+        """
+        if doc is None:
+            # No document at this path. When the bytes belong to a document at
+            # another path, that is a move only if the other file is gone; two
+            # live files with the same bytes make this one a duplicate, and
+            # rebuilding it would delete the other path's document.
+            if hash_doc is not None and self._still_exists_elsewhere(
+                hash_doc, source_path
+            ):
+                return (
+                    f"the file has the same content as document "
+                    f"{hash_doc['id'][:8]} ({hash_doc.get('file_path')}), "
+                    f"whose file still exists: this is a duplicate, not a move; "
+                    f"nothing was changed"
+                )
+            return None
+        if doc.get("file_hash") == file_hash:
+            return None  # source unchanged
+        if hash_doc is not None and hash_doc["id"] != doc["id"]:
+            return (
+                f"the file now has the same content as document "
+                f"{hash_doc['id'][:8]} ({hash_doc.get('file_path')}); "
+                f"nothing was changed"
+            )
+        if not (is_image_file(source_path) or _is_pdf(source_path)):
+            return None
+        tail = (
+            "nothing was changed and the YAML's edits were not applied. If it "
+            "is the same receipt, put the original file back and re-ingest; "
+            "otherwise process it as a new document (lt process)"
+        )
+        old_text = meta.get("ocr_text") or extracted_data.get("raw_text") or ""
+        if not has_enough_facts(old_text):
+            return (
+                f"the file changed and its YAML keeps too little of the "
+                f"original's text to check it is the same document; {tail}"
+            )
+        new_text = self._read_source_text(source_path, extracted_data.get("country"))
+        if not new_text:
+            return (
+                f"the file changed and could not be read to check it is the "
+                f"same document; {tail}"
+            )
+        verdict = compare_readings(old_text, new_text, extracted_data)
+        logger.info(
+            f"Changed source {source_path.name} against its stored reading: "
+            f"{verdict.describe()}"
+        )
+        if not verdict.same:
+            return (
+                f"the file is a different picture from the one its YAML was "
+                f"extracted from ({verdict.describe()}); {tail}"
+            )
+        return None
+
+    @staticmethod
+    def _still_exists_elsewhere(doc: dict[str, Any], source_path: Path) -> bool:
+        """Whether a document's own file is another path that is still there."""
+        other = doc.get("file_path")
+        if not other:
+            return False
+        try:
+            other_path = Path(other)
+            return (
+                other_path.is_file() and other_path.resolve() != source_path.resolve()
+            )
+        except OSError:
+            return False
+
+    def _read_source_text(self, path: Path, country: str | None) -> str | None:
+        """Text of a changed source file, or None when it cannot be read.
+
+        A PDF is read through its text layer (a scan without one reads as
+        empty, so it is refused rather than compared on nothing).
+        """
+        if _is_pdf(path):
+            from alibi.extraction.pdf import PDFExtractionError, extract_text_from_pdf
+
+            try:
+                text, _ = extract_text_from_pdf(path)
+            except PDFExtractionError as e:
+                logger.warning(f"Cannot read changed source {path.name}: {e}")
+                return None
+            return text if text.strip() else None
+
+        from alibi.extraction.ocr import ocr_image_with_retry
+
+        try:
+            text, _ = ocr_image_with_retry(
+                path,
+                ollama_url=getattr(self.config, "ollama_url", None),
+                timeout=getattr(self.config, "ocr_timeout", 60.0),
+                country=country,
+            )
+        except Exception as e:
+            logger.warning(f"Cannot read changed source {path.name}: {e}")
+            return None
+        return text
 
     @staticmethod
     def _type_to_str(doc_type: DocumentType) -> str:

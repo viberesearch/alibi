@@ -51,6 +51,8 @@ data/*.db-wal
 data/*.db-shm
 data/*.db-journal
 data/*.db.bak*
+# Any backup copy under data/ (e.g. data/yaml_store.bak_<tag>/)
+data/*.bak*
 data/*.db.backup*
 
 # Throwaway UI/analytics screenshots captured during review sessions
@@ -64,6 +66,7 @@ data/lancedb/
 
 # Environment files with secrets
 .env
+.env.bak*
 .env.local
 .env.*.local
 

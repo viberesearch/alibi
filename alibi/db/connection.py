@@ -1,5 +1,6 @@
 """Database connection management for Alibi."""
 
+import itertools
 import logging
 import os
 import sqlite3
@@ -11,6 +12,8 @@ from typing import Any, Generator, Optional
 from alibi.config import Config, get_config
 
 logger = logging.getLogger(__name__)
+
+_savepoint_ids = itertools.count(1)
 
 # ---------------------------------------------------------------------------
 # Register explicit adapters/converters to replace the deprecated defaults
@@ -40,6 +43,23 @@ sqlite3.register_adapter(datetime, _adapt_datetime)
 sqlite3.register_converter("date", _convert_date)
 sqlite3.register_converter("datetime", _convert_datetime)
 sqlite3.register_converter("timestamp", _convert_datetime)
+
+
+class _Connection(sqlite3.Connection):
+    """A connection whose commits wait while an ``atomic()`` block is open.
+
+    Store functions commit on their own (``db.get_connection().commit()``).
+    Inside ``DatabaseManager.atomic()`` those commits are deferred, so the
+    block's work is committed or rolled back as one.
+    """
+
+    hold_commits = 0
+    open_transactions = 0  # transaction() blocks outside atomic()
+
+    def commit(self) -> None:
+        if self.hold_commits:
+            return
+        super().commit()
 
 
 class DatabaseManager:
@@ -86,6 +106,7 @@ class DatabaseManager:
                 str(self.db_path),
                 detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES,
                 check_same_thread=False,
+                factory=_Connection,
             )
             # Enable foreign keys and WAL mode for concurrent reads
             self._connection.execute("PRAGMA foreign_keys = ON")
@@ -169,9 +190,23 @@ class DatabaseManager:
 
     @contextmanager
     def transaction(self) -> Generator[sqlite3.Cursor, None, None]:
-        """Context manager for database transactions."""
+        """Context manager for database transactions.
+
+        Inside ``atomic()`` the block is a savepoint: a failure undoes only
+        this block, and its work is committed with the enclosing one.
+        """
         conn = self.get_connection()
+        if getattr(conn, "hold_commits", 0):
+            with self._savepoint(conn, "tx"):
+                cursor = conn.cursor()
+                try:
+                    yield cursor
+                finally:
+                    cursor.close()
+            return
         cursor = conn.cursor()
+        if isinstance(conn, _Connection):
+            conn.open_transactions += 1
         try:
             yield cursor
             conn.commit()
@@ -180,6 +215,66 @@ class DatabaseManager:
             raise
         finally:
             cursor.close()
+            if isinstance(conn, _Connection):
+                conn.open_transactions -= 1
+
+    @contextmanager
+    def atomic(self) -> Generator[None, None, None]:
+        """Commit everything done in the block at its end, or nothing.
+
+        Commits made inside the block, by ``transaction()`` or directly on the
+        connection, are deferred to the end of the outermost block; an
+        exception rolls the block back. Blocks nest. Keep the block short: it
+        holds the database's write lock, and other threads sharing this
+        connection commit and roll back with it.
+        """
+        conn = self.get_connection()
+        if not isinstance(conn, _Connection):
+            raise RuntimeError("atomic() needs a connection from get_connection()")
+        if conn.hold_commits:
+            conn.hold_commits += 1
+            try:
+                with self._savepoint(conn, "atomic"):
+                    yield
+            finally:
+                conn.hold_commits -= 1
+            return
+        if conn.open_transactions:
+            # Committing first would commit that transaction's work early.
+            raise RuntimeError("atomic() cannot start inside transaction()")
+        conn.commit()  # earlier work is not part of this block
+        # Take the write lock now: a block that reads first and writes later
+        # cannot upgrade its lock once another connection has committed.
+        conn.execute("BEGIN IMMEDIATE")
+        conn.hold_commits = 1
+        try:
+            yield
+        except BaseException:
+            conn.hold_commits = 0
+            conn.rollback()
+            raise
+        conn.hold_commits = 0
+        try:
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+    @staticmethod
+    @contextmanager
+    def _savepoint(conn: sqlite3.Connection, kind: str) -> Generator[None, None, None]:
+        name = f"{kind}_{next(_savepoint_ids)}"
+        conn.execute(f"SAVEPOINT {name}")
+        try:
+            yield
+        except BaseException:
+            try:
+                conn.execute(f"ROLLBACK TO {name}")
+                conn.execute(f"RELEASE {name}")
+            except sqlite3.Error as e:  # SQLite already rolled back
+                logger.warning(f"Rollback to savepoint {name} failed: {e}")
+            raise
+        conn.execute(f"RELEASE {name}")
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
         """Execute a SQL statement."""

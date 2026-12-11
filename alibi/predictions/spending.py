@@ -54,7 +54,7 @@ def prepare_spending_training_data(
 
         month_key = f"{event_date.year}-{event_date.month:02d}-01"
         # Derive category from items, fall back to vendor
-        fact_items = v2_store.get_fact_items(db, f["id"])
+        fact_items = v2_store.get_reliable_fact_items(db, f["id"])
         categories: set[str] = set()
         for item in fact_items:
             cat = item.get("category")

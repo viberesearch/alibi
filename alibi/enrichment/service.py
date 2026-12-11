@@ -536,14 +536,18 @@ def enrich_pending_items(
 ) -> list[EnrichmentResult]:
     """Find and enrich fact_items that have a barcode but no brand/category.
 
+    Rows stamped ``user_confirmed`` are skipped: an owner-confirmed row with a
+    blank brand would otherwise lose its stamp to this pass.
+
     Returns:
         List of EnrichmentResult for each processed item.
     """
     rows = db.fetchall(
-        "SELECT id, barcode FROM fact_items "
+        "SELECT id, barcode FROM reliable_fact_items "
         "WHERE barcode IS NOT NULL AND barcode != '' "
         "AND (brand IS NULL OR brand = '' "
         "     OR category IS NULL OR category = '') "
+        "AND COALESCE(enrichment_source, '') != 'user_confirmed' "
         "LIMIT ?",
         (limit,),
     )
@@ -566,7 +570,7 @@ def enrich_by_barcode(
         List of EnrichmentResult for each matching item.
     """
     rows = db.fetchall(
-        "SELECT id, barcode FROM fact_items WHERE barcode = ?",
+        "SELECT id, barcode FROM reliable_fact_items WHERE barcode = ?",
         (barcode,),
     )
 
@@ -587,14 +591,18 @@ def enrich_item_by_name(
     """Enrich a single fact_item by fuzzy name matching.
 
     Uses the product resolver to find previously enriched items with
-    similar names and propagate their brand/category.
+    similar names and fills what the row lacks. A value the row already has is
+    never rewritten, and the row never resolves to itself, so a repeat run
+    writes nothing (no stamp flip, no correction event, no sibling update).
 
     Returns:
-        EnrichmentResult with success status and matched fields.
+        EnrichmentResult; ``success`` is True when something was written.
     """
     from alibi.enrichment.product_resolver import resolve_product
 
-    match = resolve_product(db, item_name, vendor_key=vendor_key)
+    match = resolve_product(
+        db, item_name, vendor_key=vendor_key, exclude_item_id=item_id
+    )
     if not match:
         return EnrichmentResult(
             item_id=item_id,
@@ -603,25 +611,30 @@ def enrich_item_by_name(
             source="product_resolver",
         )
 
+    row = db.fetchone(
+        "SELECT brand, category, unit, unit_quantity FROM fact_items WHERE id = ?",
+        (item_id,),
+    )
+    if row is None:
+        return EnrichmentResult(
+            item_id=item_id, barcode="", success=False, source="product_resolver"
+        )
+
     fields: dict[str, object] = {}
-    if match.brand:
+    if match.brand and not (row["brand"] or "").strip():
         fields["brand"] = match.brand
-    if match.category:
+    if match.category and not (row["category"] or "").strip():
         fields["category"] = match.category
 
     # Also try to fill unit/unit_quantity from the matched item's data
-    if match.unit_quantity and match.unit:
-        row = db.fetchone(
-            "SELECT unit, unit_quantity FROM fact_items WHERE id = ?",
-            (item_id,),
-        )
-        if (
-            row
-            and row["unit_quantity"] is None
-            and row["unit"] in ("pcs", "other", None)
-        ):
-            fields["unit"] = match.unit
-            fields["unit_quantity"] = match.unit_quantity
+    if (
+        match.unit_quantity
+        and match.unit
+        and row["unit_quantity"] is None
+        and row["unit"] in ("pcs", "other", None)
+    ):
+        fields["unit"] = match.unit
+        fields["unit_quantity"] = match.unit_quantity
 
     if fields:
         fields["enrichment_source"] = "product_resolver"
@@ -629,7 +642,7 @@ def enrich_item_by_name(
 
         from alibi.services.correction import update_fact_item
 
-        update_fact_item(db, item_id, fields)
+        update_fact_item(db, item_id, fields, propagate=False)
         logger.info(
             "Resolved item %s via %s (%.0f%%): brand=%s, category=%s, " "matched=%r",
             item_id[:8],
@@ -643,7 +656,7 @@ def enrich_item_by_name(
     return EnrichmentResult(
         item_id=item_id,
         barcode="",
-        success=True,
+        success=bool(fields),
         brand=match.brand,
         category=match.category,
         product_name=match.matched_name,
@@ -655,20 +668,30 @@ def enrich_pending_by_name(
     db: DatabaseManager,
     limit: int = 100,
 ) -> list[EnrichmentResult]:
-    """Find and enrich fact_items without barcode or brand/category.
+    """Find and enrich fact_items without barcode that lack a category or brand.
 
-    Uses fuzzy name matching against previously enriched products.
+    Uses fuzzy name matching against previously enriched products. Selects a
+    row when its category is blank, or its brand is blank and no pass has
+    stamped it yet: an unbranded item (most are legitimately so) is not asked
+    again every cycle. Rows stamped ``user_confirmed`` are skipped: an
+    owner-confirmed row with a blank brand would otherwise be re-stamped
+    ``product_resolver`` (39 approved Jev fixes lost their stamp this way on
+    2026-10-20). Rows lacking a category come first, so real gaps are reached
+    before the brand-only rows.
 
     Returns:
         List of EnrichmentResult for each processed item.
     """
     rows = db.fetchall(
         "SELECT fi.id, fi.name, f.vendor_key "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE (fi.barcode IS NULL OR fi.barcode = '') "
-        "AND (fi.brand IS NULL OR fi.brand = '' "
-        "     OR fi.category IS NULL OR fi.category = '') "
+        "AND (fi.category IS NULL OR fi.category = '' "
+        "     OR ((fi.brand IS NULL OR fi.brand = '') "
+        "         AND COALESCE(fi.enrichment_source, '') = '')) "
+        "AND COALESCE(fi.enrichment_source, '') != 'user_confirmed' "
+        "ORDER BY (fi.category IS NULL OR fi.category = '') DESC, fi.id "
         "LIMIT ?",
         (limit,),
     )

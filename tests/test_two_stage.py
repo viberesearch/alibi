@@ -500,3 +500,45 @@ class TestCloudEscalation:
             Path("x.jpg"), "receipt", local, self._verif(0.1), "ocr"
         )
         assert result is local
+
+
+class TestKeepPrintedDate:
+    """A cloud date that reorders the printed date's parts is undone."""
+
+    def test_year_first_misread_is_undone(self):
+        from alibi.extraction.vision import _keep_printed_date
+
+        cloud = {"date": "2013-11-26"}
+        _keep_printed_date(cloud, "Receipt\n380651 13-Nov-26 11:59", "vet.jpg")
+        assert cloud["date"] == "2026-11-13"
+
+    def test_other_disagreement_keeps_cloud_date(self):
+        """A digit misread in the OCR text does not override the cloud date."""
+        from alibi.extraction.vision import _keep_printed_date
+
+        cloud = {"date": "2026-11-13"}
+        _keep_printed_date(cloud, "Date: 18.11.2026 10:00", "x.jpg")
+        assert cloud["date"] == "2026-11-13"
+
+    def test_yy_mm_dd_slip_keeps_cloud_date(self):
+        """'26/11/13' parses as 2013-11-26; the cloud's 2026-11-13 stays."""
+        from alibi.extraction.vision import _keep_printed_date
+
+        cloud = {"date": "2026-11-13"}
+        _keep_printed_date(cloud, "TERMINAL 26/11/13 14:05", "slip.jpg")
+        assert cloud["date"] == "2026-11-13"
+
+    def test_same_year_day_month_swap_keeps_cloud_date(self):
+        """An MM/DD receipt: the parser's DD/MM reading does not override."""
+        from alibi.extraction.vision import _keep_printed_date
+
+        cloud = {"date": "2026-11-05"}
+        _keep_printed_date(cloud, "Date 11/05/2026", "us.jpg")
+        assert cloud["date"] == "2026-11-05"
+
+    def test_no_printed_date_keeps_cloud_date(self):
+        from alibi.extraction.vision import _keep_printed_date
+
+        cloud = {"date": "2013-11-26"}
+        _keep_printed_date(cloud, "no date here", "x.jpg")
+        assert cloud["date"] == "2013-11-26"

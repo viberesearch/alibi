@@ -16,10 +16,12 @@ Replaces the monolithic correction prompt for confidence 0.3-0.9 cases.
 
 import json
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any
 
 from alibi.extraction.text_parser import ParseResult, TextRegions
+from alibi.normalizers.jurisdiction import is_us_text
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +137,20 @@ def _field_to_region(field_name: str) -> str:
     return "header"  # default
 
 
+# Notes added when the text reads as a US document: month-first dates, tax on
+# top of the subtotal, no VAT number.
+_US_HEADER_NOTE = (
+    " This is an American document: a numeric date is month-first "
+    "(12/05/2026 is 2026-12-05) and there is no VAT number (an EIN, if printed, "
+    "is the tax id)."
+)
+_US_FOOTER_NOTE = (
+    " This is an American document: the sales tax is added to the subtotal "
+    "(subtotal + tax + tip = total) and is the tax field; a suggested-tip table "
+    '("18% $6.57 20% $7.30") is not the tip.'
+)
+
+
 def _build_header_prompt(
     fields: list[str],
     ocr_text: str,
@@ -158,6 +174,7 @@ def _build_header_prompt(
         f"--- OCR TEXT ---\n{ocr_text}\n--- END ---\n\n"
         "Return ONLY a JSON object with the requested fields. "
         "Use null for fields not found. Use YYYY-MM-DD for dates, HH:MM for times."
+        f"{_US_HEADER_NOTE if is_us_text(ocr_text) else ''}"
     )
 
 
@@ -184,6 +201,7 @@ def _build_footer_prompt(
         f"--- OCR TEXT ---\n{ocr_text}\n--- END ---\n\n"
         "Return ONLY a JSON object with the requested fields. "
         "Use null for fields not found. Amounts should be numbers (not strings)."
+        f"{_US_FOOTER_NOTE if is_us_text(ocr_text) else ''}"
     )
 
 
@@ -191,13 +209,39 @@ def _build_line_items_prompt(
     ocr_text: str,
     doc_type: str,
     parsed_items: list[dict[str, Any]],
+    total: Any = None,
+    tax: float | None = None,
 ) -> str:
-    """Build a micro-prompt for line item correction/enrichment."""
+    """Build a micro-prompt for line item correction/enrichment.
+
+    With the document ``total`` the prompt states it next to the sum of the
+    pre-parsed items, so the model sees whether they add up. ``tax`` is a US
+    sales tax: it is on top of the items, not in them.
+    """
     items_json = json.dumps(parsed_items, indent=2, ensure_ascii=False)
+    total_num, items_sum = _number(total), _items_sum(parsed_items)
+    check = ""
+    if total_num and items_sum is not None and tax is not None:
+        check = (
+            f"Receipt total: {total_num:.2f}, of which sales tax {tax:.2f} is "
+            f"added on top of the items, so the items (with a printed tip or "
+            f"service charge row) add up to {total_num - tax:.2f}; the "
+            f"pre-parsed items add up to {items_sum:.2f}. Items that repeat, or "
+            "are footer, payment, tax, suggested-tip or card-slip lines, are not "
+            "purchases and must be removed.\n\n"
+        )
+    elif total_num and items_sum is not None:
+        check = (
+            f"Receipt total: {total_num:.2f}; the pre-parsed items add up to "
+            f"{items_sum:.2f}. Items that repeat, or are footer, payment, tax "
+            "or card-slip lines, are not purchases and must be removed; the "
+            "items must add up to the total.\n\n"
+        )
 
     return (
         f"The following line items were pre-parsed from a {doc_type}. "
         "Some may have OCR errors or missing fields.\n\n"
+        f"{check}"
         f"--- PRE-PARSED ITEMS ---\n{items_json}\n--- END ---\n\n"
         f"--- OCR TEXT (item section) ---\n{ocr_text}\n--- END ---\n\n"
         "Tasks:\n"
@@ -328,7 +372,13 @@ def build_micro_prompts(
                 MicroPrompt(
                     fields=["line_items"],
                     region="body",
-                    prompt=_build_line_items_prompt(text, doc_type, items),
+                    prompt=_build_line_items_prompt(
+                        text,
+                        doc_type,
+                        items,
+                        parse_result.data.get("total"),
+                        _sales_tax(parse_result.data),
+                    ),
                     ocr_text=text,
                 )
             )
@@ -360,6 +410,20 @@ def build_micro_prompts(
     return prompts
 
 
+def _dict_items(raw: Any) -> list[dict[str, Any]]:
+    """The dict elements of an LLM ``line_items`` value (others are skipped)."""
+    if not isinstance(raw, list):
+        if raw:
+            logger.debug("Ignoring non-list line_items from micro-prompt: %r", raw)
+        return []
+    items = [item for item in raw if isinstance(item, dict)]
+    if len(items) != len(raw):
+        logger.debug(
+            "Skipped %d non-dict line item(s) from micro-prompt", len(raw) - len(items)
+        )
+    return items
+
+
 def merge_micro_responses(
     base_data: dict[str, Any],
     micro_prompts: list[MicroPrompt],
@@ -380,6 +444,7 @@ def merge_micro_responses(
         Merged data dict.
     """
     result = dict(base_data)
+    llm_lists: list[list[dict[str, Any]]] = []
 
     for mp, response in zip(micro_prompts, responses):
         if not response:
@@ -388,8 +453,9 @@ def merge_micro_responses(
         for field_name in mp.fields:
             if field_name == "line_items":
                 # Merge line items: use LLM items if they have more data
-                llm_items = response.get("line_items", [])
+                llm_items = _dict_items(response.get("line_items"))
                 if llm_items:
+                    llm_lists.append(llm_items)
                     result["line_items"] = _merge_line_items(
                         result.get("line_items", []), llm_items
                     )
@@ -402,7 +468,194 @@ def merge_micro_responses(
                 if val is not None:
                     result[field_name] = val
 
+    if llm_lists:
+        result["line_items"] = _reconcile_line_items(
+            result, base_data.get("line_items") or [], llm_lists[-1], base_data
+        )
     return result
+
+
+# Items whose sum is within this of the printed total reconcile with it (the
+# tolerance of ocr_select.assess_reading).
+_RECONCILE_ABS = 0.02
+_RECONCILE_REL = 0.005
+_NUMERIC_ITEM_FIELDS = (
+    "quantity",
+    "unit_price",
+    "total_price",
+    "unit_quantity",
+    "tax_rate",
+)
+
+
+def _number(value: Any) -> float | None:
+    """A finite float from a number or numeric string, else None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(str(value).replace(",", ".").replace(" ", ""))
+    except ValueError:
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _items_sum(items: list[dict[str, Any]]) -> float | None:
+    """Sum of item totals (quantity * unit_price when a total is missing)."""
+    total, seen = 0.0, False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        price = _number(item.get("total_price"))
+        if price is None:
+            qty, unit = _number(item.get("quantity")), _number(item.get("unit_price"))
+            if qty is not None and unit is not None:
+                price = qty * unit
+        if price is not None:
+            total += price
+            seen = True
+    return round(total, 2) if seen else None
+
+
+def _sales_tax(data: dict[str, Any]) -> float | None:
+    """The US sales tax of a document (added on top of its items), else None."""
+    if data.get("tax_type") != "sales_tax" and data.get("country") != "US":
+        return None
+    tax = _number(data.get("tax"))
+    return tax if tax and tax > 0 else None
+
+
+def _reconciles(
+    items: list[dict[str, Any]],
+    total: float,
+    discount: float | None,
+    tax: float | None = None,
+) -> bool:
+    """True when the item sum equals the total (or total plus a printed discount).
+
+    With a US sales ``tax`` the items add up to the total less the tax.
+    """
+    items_sum = _items_sum(items)
+    if items_sum is None:
+        return False
+    tol = max(_RECONCILE_ABS, _RECONCILE_REL * abs(total))
+    if abs(items_sum - total) <= tol:
+        return True
+    if tax is not None and abs(items_sum - (total - tax)) <= tol:
+        return True
+    return discount is not None and abs(items_sum - abs(discount) - total) <= tol
+
+
+def _norm_name(item: dict[str, Any]) -> str:
+    return " ".join(str(item.get("name") or "").lower().split())
+
+
+def _parser_numbers_llm_names(
+    parser_items: list[dict[str, Any]], llm_items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Parser items with the LLM's names and semantic fields.
+
+    An LLM item is matched to a parser item by normalised name; the rest are
+    matched by price (an LLM that reordered the items), then by position when
+    both lists are equally long, the LLM item at that position was not
+    already claimed, and its price is absent or equals the parser's (a
+    different price at the same position means another item). The parser's
+    numbers (:data:`_NUMERIC_ITEM_FIELDS`) are never taken from the LLM.
+    """
+    by_name: dict[str, int] = {}
+    for j, item in enumerate(llm_items):
+        by_name.setdefault(_norm_name(item), j)
+    claimed: set[int] = set()
+    donors: list[int | None] = []
+    for p_item in parser_items:
+        found = by_name.get(_norm_name(p_item))
+        if found is not None and found not in claimed:
+            claimed.add(found)
+            donors.append(found)
+        else:
+            donors.append(None)
+    same_count = len(parser_items) == len(llm_items)
+    if same_count:
+        for i, p_item in enumerate(parser_items):
+            if donors[i] is not None:
+                continue
+            price = _number(p_item.get("total_price"))
+            for j, l_item in enumerate(llm_items):
+                if j in claimed or price is None:
+                    continue
+                other = _number(l_item.get("total_price"))
+                if other is not None and abs(other - price) <= 0.01:
+                    claimed.add(j)
+                    donors[i] = j
+                    break
+    merged = []
+    for i, p_item in enumerate(parser_items):
+        donor = donors[i]
+        if donor is None and same_count and i not in claimed:
+            llm_price = _number(llm_items[i].get("total_price"))
+            parser_price = _number(p_item.get("total_price"))
+            if (
+                llm_price is None
+                or parser_price is None
+                or abs(llm_price - parser_price) <= 0.01
+            ):
+                donor = i
+                claimed.add(i)
+        item = dict(p_item)
+        if donor is not None:
+            for k, v in llm_items[donor].items():
+                if v is not None and k not in _NUMERIC_ITEM_FIELDS:
+                    item[k] = v
+        merged.append(item)
+    return merged
+
+
+def _reconcile_line_items(
+    result: dict[str, Any],
+    parser_items: list[dict[str, Any]],
+    llm_items: list[dict[str, Any]],
+    base_data: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Choose the line items that add up to the printed total.
+
+    The field-wise merge lets the LLM overwrite parser numbers and keeps the
+    longer list, so a reading the parser got right can be spoiled (and a
+    spurious long parser list can beat a correct short LLM one). The printed
+    total is the arbiter: when the merged items do not add up to it and
+    exactly one of the other candidates does, that candidate wins. With no
+    total, or when the merge adds up, the merge stands.
+
+    Candidates: the parser items (their numbers kept, the LLM's names and
+    semantic fields added), the LLM items, the merge.
+    """
+    merged = result.get("line_items") or []
+    total = _number(result.get("total"))
+    if total is None:
+        total = _number(base_data.get("total") or base_data.get("amount"))
+    if not total:
+        return merged
+    discount = _number(result.get("discount") or base_data.get("discount"))
+    tax = _sales_tax({**base_data, **{k: v for k, v in result.items() if v}})
+    if _reconciles(merged, total, discount, tax):
+        return merged
+    if parser_items and _reconciles(parser_items, total, discount, tax):
+        logger.info(
+            "micro-prompt merge: kept parser numbers (items sum %s = total %s, "
+            "merged sum %s)",
+            _items_sum(parser_items),
+            total,
+            _items_sum(merged),
+        )
+        return _parser_numbers_llm_names(parser_items, llm_items)
+    if llm_items and _reconciles(llm_items, total, discount, tax):
+        logger.info(
+            "micro-prompt merge: took the LLM items (sum %s = total %s, "
+            "merged sum %s)",
+            _items_sum(llm_items),
+            total,
+            _items_sum(merged),
+        )
+        return llm_items
+    return merged
 
 
 def _merge_line_items(
@@ -502,6 +755,11 @@ def run_micro_prompts(
             logger.debug(
                 f"Micro-prompt [{mp.region}] for {mp.fields}: "
                 f"{len(response)} keys returned"
+            )
+            logger.debug(
+                "Micro-prompt [%s] reply: %s",
+                mp.region,
+                json.dumps(response, ensure_ascii=False, default=str)[:2000],
             )
         except Exception as e:
             logger.warning(f"Micro-prompt [{mp.region}] for {mp.fields} failed: {e}")

@@ -693,3 +693,295 @@ class TestV2InvoicePayment:
         assert len(payment_atoms) == 1
         data = json.loads(payment_atoms[0]["data"])
         assert data["method"] == "bank_transfer"
+
+
+# Two documents of one purchase that name the merchant differently (synthetic
+# names, amounts, dates and times).
+GOODS_RECEIPT_EXTRACTION = {
+    "document_type": "receipt",
+    "vendor": "Вареничная Альфа",
+    "vendor_legal_name": "ИП Тестовые Пельмени",
+    "date": "2026-01-15",
+    "time": "10:05",
+    "total": "1234.00",
+    "currency": "KZT",
+    "payment_method": "card",
+    "line_items": [
+        {"name": "ПЕЛЬМЕНИ", "quantity": 1, "unit_price": 1234, "total_price": 1234}
+    ],
+    "raw_text": "goods receipt",
+}
+FISCAL_RECEIPT_EXTRACTION = dict(
+    GOODS_RECEIPT_EXTRACTION,
+    vendor="Тестовые Пельмени",
+    vendor_tax_id="123456789012",
+    raw_text="fiscal receipt",
+)
+DINER_BILL_EXTRACTION = {
+    "document_type": "receipt",
+    "vendor": "Кафе Тест",
+    "vendor_legal_name": "ИП Иванов П.С.",
+    "date": "2026-02-03",
+    "time": "12:10",
+    "total": "2222.00",
+    "currency": "RUB",
+    "payment_method": "card",
+    "line_items": [
+        {"name": "СТЕЙК", "quantity": 1, "unit_price": 2222, "total_price": 2222}
+    ],
+    "raw_text": "diner bill",
+}
+DINER_SLIP_EXTRACTION = {
+    "document_type": "payment_confirmation",
+    "vendor": "ИП Иванов Пётр Сергеевич",
+    "vendor_legal_name": "ИП Иванов Пётр Сергеевич",
+    "date": "2026-02-03",
+    "time": "12:13",
+    "total": "2222.00",
+    "currency": "RUB",
+    "payment_method": "visa",
+    "raw_text": "diner slip",
+}
+
+
+class TestOneMerchantUnderTwoNames:
+    """Documents of one purchase must end up as one fact even when the merchant
+    is named differently on each (brand vs legal entity, initials vs full name)."""
+
+    def _ingest(self, pipeline, tmp_path, docs):
+        for i, (doc_type, data) in enumerate(docs):
+            img = _make_receipt_image(tmp_path, f"doc{i}.jpg")
+            with (
+                patch.object(pipeline, "_detect_document_type") as mock_detect,
+                patch.object(pipeline, "_extract_document") as mock_extract,
+            ):
+                mock_detect.return_value = doc_type
+                mock_extract.return_value = data
+                pipeline.process_file(img)
+
+    @pytest.mark.parametrize("fiscal_first", [False, True])
+    def test_goods_and_fiscal_receipt_one_fact(
+        self, pipeline, db, tmp_path, fiscal_first
+    ):
+        docs = [
+            (DocumentType.RECEIPT, GOODS_RECEIPT_EXTRACTION),
+            (DocumentType.RECEIPT, FISCAL_RECEIPT_EXTRACTION),
+        ]
+        self._ingest(pipeline, tmp_path, docs[::-1] if fiscal_first else docs)
+
+        assert len(db.fetchall("SELECT id FROM clouds", ())) == 1
+        assert len(db.fetchall("SELECT id FROM facts", ())) == 1
+        # One fact, two identities: the goods receipt has no tax id, so it gets
+        # a name-only identity apart from the registered fiscal one.
+        identities = db.fetchall(
+            "SELECT id FROM identities WHERE entity_type = 'vendor'", ()
+        )
+        assert len(identities) == 2
+
+    @pytest.mark.parametrize("slip_first", [False, True])
+    def test_sole_trader_bill_and_slip_one_fact(
+        self, pipeline, db, tmp_path, slip_first
+    ):
+        docs = [
+            (DocumentType.RECEIPT, DINER_BILL_EXTRACTION),
+            (DocumentType.PAYMENT_CONFIRMATION, DINER_SLIP_EXTRACTION),
+        ]
+        self._ingest(pipeline, tmp_path, docs[::-1] if slip_first else docs)
+
+        assert len(db.fetchall("SELECT id FROM clouds", ())) == 1
+        assert len(db.fetchall("SELECT id FROM facts", ())) == 1
+
+    def test_other_sole_trader_same_amount_stays_separate(self, pipeline, db, tmp_path):
+        other_slip = dict(
+            DINER_SLIP_EXTRACTION,
+            vendor="ИП Иванов Алексей Сергеевич",
+            vendor_legal_name="ИП Иванов Алексей Сергеевич",
+            raw_text="other slip",
+        )
+        self._ingest(
+            pipeline,
+            tmp_path,
+            [
+                (DocumentType.RECEIPT, DINER_BILL_EXTRACTION),
+                (DocumentType.PAYMENT_CONFIRMATION, other_slip),
+            ],
+        )
+        assert len(db.fetchall("SELECT id FROM facts", ())) == 2
+
+
+def _slip(vendor: str, tax_id: str | None = None, legal: str | None = None) -> dict:
+    data = {
+        "document_type": "payment_confirmation",
+        "vendor": vendor,
+        "date": "2026-03-04",
+        "time": "15:20",
+        "total": "777.00",
+        "currency": "RUB",
+        "payment_method": "visa",
+        "raw_text": f"slip {vendor} {tax_id}",
+    }
+    if tax_id:
+        data["vendor_tax_id"] = tax_id
+    if legal:
+        data["vendor_legal_name"] = legal
+    return data
+
+
+def _receipt(vendor: str, tax_id: str | None = None, legal: str | None = None) -> dict:
+    data = dict(
+        _slip(vendor, tax_id, legal),
+        document_type="receipt",
+        time="15:18",
+        payment_method="card",
+        raw_text=f"receipt {vendor} {tax_id}",
+        line_items=[
+            {"name": "ЧАЙ", "quantity": 1, "unit_price": 777, "total_price": 777}
+        ],
+    )
+    return data
+
+
+SLIP = DocumentType.PAYMENT_CONFIRMATION
+RECEIPT = DocumentType.RECEIPT
+
+
+class TestOneCloudOneTaxId:
+    """A cloud never contains two different tax ids, however the names chain."""
+
+    def _ingest(self, pipeline, tmp_path, docs):
+        TestOneMerchantUnderTwoNames._ingest(self, pipeline, tmp_path, docs)
+
+    def _tax_ids_by_cloud(self, db) -> dict[str, set[str]]:
+        rows = db.fetchall(
+            "SELECT cb.cloud_id, a.data FROM cloud_bundles cb "
+            "JOIN bundle_atoms ba ON ba.bundle_id = cb.bundle_id "
+            "JOIN atoms a ON a.id = ba.atom_id WHERE a.atom_type = 'vendor'",
+            (),
+        )
+        out: dict[str, set[str]] = {}
+        for r in rows:
+            data = json.loads(r["data"]) if isinstance(r["data"], str) else r["data"]
+            ids = out.setdefault(r["cloud_id"], set())
+            if data.get("tax_id"):
+                ids.add(data["tax_id"])
+        return out
+
+    def _assert_split(self, db, first: str, second: str) -> None:
+        by_cloud = self._tax_ids_by_cloud(db)
+        assert all(len(ids) <= 1 for ids in by_cloud.values()), by_cloud
+        assert any(first in ids for ids in by_cloud.values())
+        assert any(second in ids for ids in by_cloud.values())
+        assert len(db.fetchall("SELECT id FROM facts", ())) >= 2
+
+    @pytest.mark.parametrize("order", [(0, 1, 2), (1, 0, 2), (1, 2, 0), (2, 1, 0)])
+    def test_initials_do_not_chain_two_sole_traders(
+        self, pipeline, db, tmp_path, order
+    ):
+        docs = [
+            (SLIP, _slip("ИП Иванов Иван Иванович", "111111111111")),
+            (RECEIPT, _receipt("ИП Иванов И.И.")),
+            (SLIP, _slip("ИП Иванов Игорь Ильич", "987654321000")),
+        ]
+        self._ingest(pipeline, tmp_path, [docs[i] for i in order])
+        self._assert_split(db, "111111111111", "987654321000")
+
+    def test_trade_name_does_not_chain_two_legal_entities(self, pipeline, db, tmp_path):
+        self._ingest(
+            pipeline,
+            tmp_path,
+            [
+                (
+                    RECEIPT,
+                    _receipt("Пекарня Один", "111111111111", 'ООО "Ромашка"'),
+                ),
+                (SLIP, _slip("Ромашка")),
+                (SLIP, _slip("Ромашка", "987654321000", "ООО Ромашка")),
+            ],
+        )
+        self._assert_split(db, "111111111111", "987654321000")
+
+    def test_goods_receipt_does_not_chain_fiscal_and_other_slip(
+        self, pipeline, db, tmp_path
+    ):
+        self._ingest(
+            pipeline,
+            tmp_path,
+            [
+                (RECEIPT, _receipt("ООО Ромашка", "111111111111")),
+                (RECEIPT, _receipt("Ромашка Кафе")),
+                (SLIP, _slip("Ромашка Кафе", "987654321000")),
+            ],
+        )
+        self._assert_split(db, "111111111111", "987654321000")
+
+
+class TestNameOnlyVendorLearning:
+    def test_unregistered_cafe_on_two_dates_shares_identity_and_template(
+        self, pipeline, db, tmp_path
+    ):
+        from alibi.extraction.templates import (
+            VendorTemplate,
+            find_template_for_vendor,
+            save_vendor_template,
+        )
+
+        first = _receipt("Кофейня Тест")
+        second = dict(first, date="2026-03-11", raw_text="receipt two")
+        TestOneMerchantUnderTwoNames._ingest(
+            self, pipeline, tmp_path, [(RECEIPT, first), (RECEIPT, second)]
+        )
+        assert len(db.fetchall("SELECT id FROM facts", ())) == 2
+        identities = db.fetchall(
+            "SELECT id FROM identities WHERE entity_type = 'vendor'", ()
+        )
+        assert len(identities) == 1
+
+        save_vendor_template(
+            db, identities[0]["id"], VendorTemplate(layout_type="columnar")
+        )
+        template, identity_id, _ = find_template_for_vendor(
+            db, vendor_name="Кофейня Тест"
+        )
+        assert identity_id == identities[0]["id"]
+        assert template is not None
+
+
+class TestRegistrationIdsEndToEnd:
+    def _ingest(self, pipeline, tmp_path, docs):
+        TestOneMerchantUnderTwoNames._ingest(self, pipeline, tmp_path, docs)
+
+    def test_valid_similar_tax_ids_same_amount_and_date_stay_two_facts(
+        self, pipeline, db, tmp_path
+    ):
+        self._ingest(
+            pipeline,
+            tmp_path,
+            [
+                (RECEIPT, _receipt("ООО Ромашка", "0099123457")),
+                (SLIP, _slip("ООО Ромашка", "0099123425")),
+            ],
+        )
+        assert len(db.fetchall("SELECT id FROM facts", ())) == 2
+
+    def test_history_vat_does_not_register_a_no_vat_receipt(
+        self, pipeline, db, tmp_path
+    ):
+        with_vat = dict(_receipt("PAPAS Test"), vendor_vat="10355430K", currency="EUR")
+        without = dict(_receipt("PAPAS Test"), date="2026-03-05", currency="EUR")
+        without["line_items"] = [
+            {"name": "ЧАЙ", "quantity": 1, "unit_price": 5, "total_price": 5}
+        ]
+        without["total"] = "5.00"
+        self._ingest(pipeline, tmp_path, [(RECEIPT, with_vat), (RECEIPT, without)])
+
+        identities = db.fetchall(
+            "SELECT id FROM identities WHERE entity_type = 'vendor'", ()
+        )
+        assert len(identities) == 2
+        vats = [
+            json.loads(r["data"]).get("vat_number")
+            for r in db.fetchall(
+                "SELECT data FROM atoms WHERE atom_type = 'vendor' ORDER BY rowid", ()
+            )
+        ]
+        assert vats == ["10355430K", None]

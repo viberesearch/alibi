@@ -19,8 +19,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from alibi.clouds.collapse import try_collapse
+from alibi.clouds.formation import cloud_registry_ids, registry_identity_ids
+from alibi.clouds.review import carry_eur_rate, collapse_cloud
 from alibi.db.connection import DatabaseManager
-from alibi.db.models import Cloud, CloudStatus
+from alibi.db.models import CloudStatus
 from alibi.db import v2_store
 
 logger = logging.getLogger(__name__)
@@ -43,6 +45,7 @@ def move_bundle(
     db: DatabaseManager,
     bundle_id: str,
     target_cloud_id: str | None = None,
+    learn: bool = True,
 ) -> CorrectionResult:
     """Move a bundle to a different cloud and re-collapse both clouds.
 
@@ -50,6 +53,10 @@ def move_bundle(
         db: Database manager.
         bundle_id: The bundle to move.
         target_cloud_id: Cloud to move it to, or None to create a new cloud.
+        learn: Teach the identity registry and the formation learner from the
+            move. True for the owner's moves; False for a move the pipeline
+            makes by itself (``find_tipped_slip_for_receipt``), which is no
+            owner decision.
 
     Returns:
         CorrectionResult with new fact IDs after re-collapse.
@@ -69,6 +76,7 @@ def move_bundle(
         v2_store.delete_fact(db, source_fact["id"])
 
     # 3. Move the bundle
+    target_fact = None
     if target_cloud_id:
         # Delete target fact too (will re-collapse)
         target_fact = v2_store.get_fact_for_cloud(db, target_cloud_id)
@@ -90,7 +98,7 @@ def move_bundle(
     # 4. Re-collapse source cloud (if it still has bundles)
     source_bundles = v2_store.get_bundles_in_cloud(db, source_cloud_id)
     if source_bundles:
-        source_fact_id = _try_recollapse(db, source_cloud_id)
+        source_fact_id = _try_recollapse(db, source_cloud_id, previous=source_fact)
         result.source_fact_id = source_fact_id
         if source_fact and source_fact_id:
             v2_store.migrate_fact_annotations(db, source_fact["id"], source_fact_id)
@@ -101,7 +109,7 @@ def move_bundle(
     # 5. Re-collapse target cloud
     target_cid = result.target_cloud_id
     if target_cid:
-        target_fact_id = _try_recollapse(db, target_cid)
+        target_fact_id = _try_recollapse(db, target_cid, previous=target_fact)
         result.target_fact_id = target_fact_id
         if target_fact_id:
             # Annotations from the replaced target fact, and from the moved
@@ -112,23 +120,24 @@ def move_bundle(
             if source_fact and not source_bundles:
                 v2_store.migrate_fact_annotations(db, source_fact["id"], target_fact_id)
 
-    # 6. Identity feedback: teach the registry when vendors are merged
-    try:
-        _teach_identity_from_correction(db, bundle_id, result.target_cloud_id)
-    except Exception as e:
-        logger.debug(f"Identity feedback skipped: {e}")
+    if learn:
+        # 6. Identity feedback: teach the registry when vendors are merged
+        try:
+            _teach_identity_from_correction(db, bundle_id, result.target_cloud_id)
+        except Exception as e:
+            logger.debug(f"Identity feedback skipped: {e}")
 
-    # 7. Record correction for cloud formation learning (fail-safe)
-    try:
-        _record_correction_feature(
-            db,
-            bundle_id,
-            result.source_cloud_id,
-            result.target_cloud_id,
-            target_cloud_id is None,  # was_false_positive = splitting out
-        )
-    except Exception as e:
-        logger.debug(f"Correction recording skipped: {e}")
+        # 7. Record correction for cloud formation learning (fail-safe)
+        try:
+            _record_correction_feature(
+                db,
+                bundle_id,
+                result.source_cloud_id,
+                result.target_cloud_id,
+                target_cloud_id is None,  # was_false_positive = splitting out
+            )
+        except Exception as e:
+            logger.debug(f"Correction recording skipped: {e}")
 
     result.success = True
     return result
@@ -151,7 +160,7 @@ def recollapse_cloud(
     if existing:
         v2_store.delete_fact(db, existing["id"])
 
-    fact_id = _try_recollapse(db, cloud_id)
+    fact_id = _try_recollapse(db, cloud_id, previous=existing)
     if existing and fact_id:
         v2_store.migrate_fact_annotations(db, existing["id"], fact_id)
     return fact_id
@@ -219,6 +228,7 @@ def _record_correction_feature(
         BundleType(moved_type) if moved_type else BundleType.BASKET,
         moved_atoms,
     )
+    summaries = [moved_summary]
 
     # Extract source cloud vendor info from other bundles
     vendor_key_a = moved_summary.vendor_key
@@ -236,6 +246,10 @@ def _record_correction_feature(
             other_atoms,
         )
         vendor_key_b = other_summary.vendor_key
+        summaries.append(other_summary)
+        # Same registry evidence as ingest: a card terminal's label the owner
+        # linked to a company scores as that company.
+        registry_identity_ids(db, summaries)
 
         # Compute feature values
         vs = _vendor_score(moved_summary, other_summary)
@@ -355,8 +369,19 @@ def _teach_identity_from_correction(
     )
 
 
-def _try_recollapse(db: DatabaseManager, cloud_id: str) -> str | None:
+def _try_recollapse(
+    db: DatabaseManager,
+    cloud_id: str,
+    previous: dict[str, Any] | None = None,
+) -> str | None:
     """Run collapse logic on a cloud and store the result if it collapses.
+
+    Goes through the same ``collapse_cloud`` as ingestion, so the rebuilt fact
+    gets the identity's canonical vendor key and a review status derived from
+    the cloud's documents (a plain re-collapse no longer turns a
+    ``needs_review`` fact into ``confirmed``). ``previous`` is the fact this
+    one replaces: its EUR rate is carried over when currency and date are
+    unchanged.
 
     Returns the fact ID if collapsed, None otherwise.
     """
@@ -364,8 +389,7 @@ def _try_recollapse(db: DatabaseManager, cloud_id: str) -> str | None:
     if not bundles:
         return None
 
-    cloud = Cloud(id=cloud_id, status=CloudStatus.FORMING)
-    collapse_result = try_collapse(cloud, bundles)
+    collapse_result = collapse_cloud(db, cloud_id, bundles=bundles)
 
     if collapse_result.collapsed and collapse_result.fact:
         fact = collapse_result.fact
@@ -373,6 +397,7 @@ def _try_recollapse(db: DatabaseManager, cloud_id: str) -> str | None:
         for item in collapse_result.items:
             item.fact_id = fact.id
         v2_store.store_fact(db, fact, collapse_result.items)
+        carry_eur_rate(db, fact, previous)
         return fact.id
     else:
         v2_store.set_cloud_status(db, cloud_id, collapse_result.cloud_status.value)

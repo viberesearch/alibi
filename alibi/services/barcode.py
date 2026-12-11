@@ -103,7 +103,7 @@ def enrich_items_by_barcode(db: DatabaseManager, barcode: str) -> dict[str, int]
     from alibi.enrichment.service import enrich_item
 
     rows = db.fetchall(
-        "SELECT id FROM fact_items "
+        "SELECT id FROM reliable_fact_items "
         "WHERE barcode = ? AND (brand IS NULL OR brand = '')",
         (barcode,),
     )

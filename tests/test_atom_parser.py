@@ -441,6 +441,27 @@ class TestParseExtraction:
 # ---------------------------------------------------------------------------
 
 
+class TestVendorAtomDetails:
+    def _vendor(self, **extra):
+        raw = _receipt_extraction()
+        raw.update(extra)
+        result = parse_extraction(DOC_ID, raw)
+        return next(a for a in result.atoms if a.atom_type == AtomType.VENDOR).data
+
+    def test_email_is_never_a_website(self) -> None:
+        data = self._vendor(vendor_website="petgarden4@gmail.com")
+        assert "website" not in data
+
+    def test_real_website_kept(self) -> None:
+        assert self._vendor(vendor_website="www.example.cy")["website"] == (
+            "www.example.cy"
+        )
+
+    def test_mixed_script_address_folded(self) -> None:
+        data = self._vendor(vendor_address="LIMASSOL, KY\u03a0\u0420\u041e\u03a3")
+        assert data["address"] == "LIMASSOL, \u039a\u03a5\u03a0\u03a1\u039f\u03a3"
+
+
 class TestExtractUnitFromName:
     def test_embedded_ml(self) -> None:
         r = _extract_unit_from_name("Red Bull White 250ml")
@@ -963,7 +984,7 @@ class TestMigration009:
         config = Config(db_path=tmp_path / "test.db")
         manager = DatabaseManager(config)
         manager.initialize()
-        assert manager.get_schema_version() == 46
+        assert manager.get_schema_version() == 48
         manager.close()
 
 

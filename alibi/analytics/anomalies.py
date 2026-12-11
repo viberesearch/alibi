@@ -58,7 +58,7 @@ def detect_anomalies(
         SELECT f.id, f.vendor, f.total_amount, f.event_date,
                GROUP_CONCAT(DISTINCT fi.category) as categories
         FROM facts f
-        LEFT JOIN fact_items fi ON f.id = fi.fact_id
+        LEFT JOIN reliable_fact_items fi ON f.id = fi.fact_id
         WHERE f.fact_type IN ('purchase', 'subscription_payment')
               AND f.event_date >= ?
         GROUP BY f.id

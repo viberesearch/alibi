@@ -104,7 +104,7 @@ SELECT
     fi.unit_quantity AS unit_quantity,
     f.event_date   AS event_date,
     pc.data        AS product_data
-FROM fact_items fi
+FROM reliable_fact_items fi
 JOIN facts f         ON fi.fact_id = f.id
 JOIN product_cache pc ON fi.barcode = pc.barcode
 WHERE fi.barcode IS NOT NULL
@@ -171,7 +171,7 @@ def nutrition_summary(
     total_where = "WHERE " + " AND ".join(total_conditions) if total_conditions else ""
     total_sql = f"""
 SELECT f.event_date, COUNT(*) AS cnt
-FROM fact_items fi
+FROM reliable_fact_items fi
 JOIN facts f ON fi.fact_id = f.id
 {total_where}
 GROUP BY f.event_date
@@ -316,7 +316,7 @@ SELECT
     fi.quantity    AS quantity,
     fi.unit_quantity AS unit_quantity,
     pc.data        AS product_data
-FROM fact_items fi
+FROM reliable_fact_items fi
 LEFT JOIN product_cache pc ON fi.barcode = pc.barcode
 WHERE fi.id = ?
 """,

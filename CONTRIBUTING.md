@@ -23,6 +23,9 @@ uv sync --group dev
 uv sync --group dev --extra telegram   # Telegram bot
 uv sync --group dev --extra gemini     # Gemini enrichment
 uv sync --group dev --extra barcode    # Barcode scanning
+uv sync --group dev --extra qr         # Fiscal receipt QR decoding (OpenCV WeChat + zxing)
+uv sync --group dev --extra ocr        # doctr OCR backend (experimental)
+uv sync --group dev --extra macos      # Apple Vision OCR (macOS host only)
 uv sync --group dev --extra all        # Everything
 
 # Initialize database
