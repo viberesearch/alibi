@@ -501,7 +501,7 @@ def get_line_items(
                fi.quantity, fi.unit, fi.unit_price,
                fi.total_price, fi.brand,
                f.vendor, f.event_date
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         LEFT JOIN facts f ON fi.fact_id = f.id
         {where}
         ORDER BY f.event_date DESC, fi.name
@@ -557,7 +557,7 @@ def analyze_spending_patterns(
         """
         SELECT fi.category, COUNT(*) as count,
                SUM(CAST(fi.total_price AS REAL)) as total
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         LEFT JOIN facts f ON fi.fact_id = f.id
         WHERE fi.category IS NOT NULL
               AND f.event_date >= ?

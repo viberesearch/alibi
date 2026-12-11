@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field
-from pathlib import Path
+from decimal import Decimal
 from typing import Any, Callable
 
 from alibi.atoms.parser import _parse_item_atom, _parse_vat_analysis
@@ -37,6 +37,7 @@ from alibi.db.connection import DatabaseManager
 from alibi.db.models import Atom, BundleAtomRole
 from alibi.enrichment.coverage import item_coverage_report
 from alibi.normalizers.currency import normalize_currency
+from alibi.services import confirmed_fields
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,12 @@ class DocReextract:
     items_before: int = 0
     items_after: int = 0
     skipped: str | None = None
+    # Confirmed lines of the replaced atoms: how many reappear on a new line
+    # (with the stamp and the values), and the names of those that found none.
+    confirmed_carried: int = 0
+    confirmed_lost: list[str] = field(default_factory=list)
+    applied: bool = False
+    yaml_synced: bool = False
 
 
 @dataclass
@@ -80,6 +87,9 @@ class ReextractResult:
     would_change: bool = False
     applied: bool = False
     error: str | None = None
+    # Documents whose item atoms changed but whose YAML was not rewritten
+    # (--no-yaml-sync): the YAML is another reading until it is synced.
+    unsynced: list[str] = field(default_factory=list)
 
     @property
     def vendor_key_preserved(self) -> bool:
@@ -169,9 +179,11 @@ def _doc_extraction(
 
 
 def _count_item_atoms(db: DatabaseManager, bundle_id: str) -> int:
-    """Count BASKET_ITEM atoms currently linked to a bundle."""
+    """Count BASKET_ITEM atoms linked to a bundle, not counting removed lines."""
     row = db.fetchone(
-        "SELECT COUNT(*) AS n FROM bundle_atoms WHERE bundle_id = ? AND role = ?",
+        "SELECT COUNT(*) AS n FROM bundle_atoms ba JOIN atoms a ON a.id = ba.atom_id "
+        "WHERE ba.bundle_id = ? AND ba.role = ? "
+        "AND COALESCE(json_extract(a.data, '$.excluded'), 0) != 1",
         (bundle_id, BundleAtomRole.BASKET_ITEM.value),
     )
     return int(row["n"]) if row else 0
@@ -183,38 +195,141 @@ def _build_item_atoms(
     currency: str,
     language: str | None,
     raw_text: str,
-) -> list[Atom]:
-    """Parse re-extracted line items into normalized ITEM atoms."""
+) -> list[tuple[int, Atom]]:
+    """Parse re-extracted line items into normalized ITEM atoms.
+
+    Each atom comes with the index of its line in ``line_items`` and carries it
+    as ``line_index``, so a value confirmed later is written to the right line
+    of the YAML (``alibi/services/confirmed_fields.py``).
+    """
     vat_mapping = _parse_vat_analysis(raw_text or "")
-    atoms: list[Atom] = []
-    for raw_item in line_items:
+    atoms: list[tuple[int, Atom]] = []
+    for index, raw_item in enumerate(line_items):
         if not isinstance(raw_item, dict):
             continue
         atom = _parse_item_atom(document_id, raw_item, currency, language, vat_mapping)
         if atom is not None:
-            atoms.append(atom)
+            atom.data["line_index"] = index
+            atoms.append((index, atom))
     return atoms
 
 
-def _swap_item_atoms(
-    db: DatabaseManager, bundle_id: str, new_atoms: list[Atom]
-) -> None:
-    """Replace a bundle's ITEM atoms with ``new_atoms`` (single transaction)."""
-    old = db.fetchall(
-        "SELECT a.id FROM atoms a JOIN bundle_atoms ba ON a.id = ba.atom_id "
+def _old_item_atoms(
+    db: DatabaseManager, bundle_id: str
+) -> list[tuple[str, dict[str, Any]]]:
+    """The bundle's item atoms as (id, data), in YAML order where known."""
+    rows = db.fetchall(
+        "SELECT a.id, a.data FROM atoms a JOIN bundle_atoms ba ON a.id = ba.atom_id "
         "WHERE ba.bundle_id = ? AND ba.role = ?",
         (bundle_id, BundleAtomRole.BASKET_ITEM.value),
     )
-    old_ids = [r["id"] for r in old]
-    with db.transaction() as cur:
+    out = [(r["id"], json.loads(r["data"]) if r["data"] else {}) for r in rows]
+
+    def position(entry: tuple[str, dict[str, Any]]) -> int:
+        index = entry[1].get("line_index")
+        return index if isinstance(index, int) else 10**9
+
+    out.sort(key=position)
+    return out
+
+
+def _item_key(data: dict[str, Any]) -> tuple[str, Decimal | None]:
+    total: Decimal | None
+    try:
+        total = Decimal(str(data.get("total_price"))).quantize(Decimal("0.01"))
+    except Exception:
+        total = None
+    return str(data.get("name") or "").strip().casefold(), total
+
+
+def _carry_confirmed(
+    old_atoms: list[tuple[str, dict[str, Any]]],
+    new_items: list[dict[str, Any]],
+    built: list[tuple[int, Atom]],
+    currency: str,
+    language: str | None,
+    raw_text: str,
+) -> tuple[list[tuple[int, Atom]], int, list[str]]:
+    """Give each confirmed or removed old line the new line that is the same item.
+
+    A confirmed (or ``excluded``) line of the replaced atoms goes to the new
+    line with the same casefolded name and total (the next free one when several
+    are alike), else the only unclaimed line with the same total and the same
+    product name (a respelling, not a longer or different name). The values the
+    person confirmed and the ``confirmed`` list (or the ``excluded`` flag) are
+    written onto that line of ``new_items``, so the YAML carries them, and the
+    atom is parsed again from it. Returns the atoms, the number carried and the
+    names that found no line.
+    """
+    wanted = [
+        (_item_key(d), d)
+        for _id, d in old_atoms
+        if (isinstance(d.get("confirmed"), dict) and d["confirmed"])
+        or d.get("excluded")
+    ]
+    if not wanted:
+        return built, 0, []
+    vat_mapping = _parse_vat_analysis(raw_text or "")
+    free = {index: atom for index, atom in built}
+    carried = 0
+    lost: list[str] = []
+    for (name, total), old_data in wanted:
+        exact = [i for i, a in free.items() if _item_key(a.data) == (name, total)]
+        close = [
+            i
+            for i, a in free.items()
+            if total is not None
+            and _item_key(a.data)[1] == total
+            and confirmed_fields.same_product(name, _item_key(a.data)[0])
+        ]
+        pick = exact[0] if exact else close[0] if len(close) == 1 else None
+        if pick is None:
+            lost.append(name)
+            continue
+        raw = new_items[pick]
+        confirmed = old_data.get("confirmed")
+        if isinstance(confirmed, dict) and confirmed:
+            for fname, value in confirmed.items():
+                raw[fname] = value
+            raw["confirmed"] = list(confirmed)
+        if old_data.get("excluded"):
+            raw["excluded"] = True
+            if old_data.get("excluded_reason"):
+                raw["excluded_reason"] = old_data["excluded_reason"]
+        atom = _parse_item_atom(
+            free[pick].document_id, raw, currency, language, vat_mapping
+        )
+        if atom is None:
+            lost.append(name)
+            continue
+        atom.data["line_index"] = pick
+        del free[pick]
+        built = [(i, atom if i == pick else a) for i, a in built]
+        carried += 1
+    return built, carried, lost
+
+
+def _swap_item_atoms(
+    db: DatabaseManager,
+    bundle_id: str,
+    new_atoms: list[Atom],
+    cur: Any | None = None,
+) -> None:
+    """Replace a bundle's ITEM atoms with ``new_atoms``.
+
+    Runs in the caller's transaction when ``cur`` is given, else in its own.
+    """
+    old_ids = [aid for aid, _data in _old_item_atoms(db, bundle_id)]
+
+    def swap(cursor: Any) -> None:
         for aid in old_ids:
-            cur.execute(
+            cursor.execute(
                 "DELETE FROM bundle_atoms WHERE bundle_id = ? AND atom_id = ?",
                 (bundle_id, aid),
             )
-            cur.execute("DELETE FROM atoms WHERE id = ?", (aid,))
+            cursor.execute("DELETE FROM atoms WHERE id = ?", (aid,))
         for atom in new_atoms:
-            cur.execute(
+            cursor.execute(
                 "INSERT INTO atoms (id, document_id, atom_type, data, confidence) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (
@@ -225,57 +340,72 @@ def _swap_item_atoms(
                     float(atom.confidence),
                 ),
             )
-            cur.execute(
+            cursor.execute(
                 "INSERT OR IGNORE INTO bundle_atoms (bundle_id, atom_id, role) "
                 "VALUES (?, ?, ?)",
                 (bundle_id, atom.id, BundleAtomRole.BASKET_ITEM.value),
             )
 
+    if cur is not None:
+        swap(cur)
+        return
+    with db.transaction() as own:
+        swap(own)
 
-def _sync_yaml(
-    db: DatabaseManager,
-    document_id: str,
-    yaml_path: str | None,
-    extraction: dict[str, Any],
-    new_line_items: list[dict[str, Any]],
-) -> None:
-    """Write richer line_items back to the DB extraction JSON and YAML SSOT.
 
-    The YAML store stays the human-editable record of *what was extracted*; the
-    DB stays the record of *how it collapsed*. Re-collapse (not reingest) is the
-    application path, so this only keeps the SSOT honest -- it does not change
-    how the fact collapsed.
+@dataclass
+class _Plan:
+    """One improving document: what replaces its item atoms and YAML list."""
+
+    bundle_id: str
+    document_id: str
+    atoms: list[Atom]
+    items: list[dict[str, Any]]
+    extraction: dict[str, Any]
+    yaml_path: str | None
+    doc: DocReextract
+
+
+def _apply_plan(db: DatabaseManager, plan: _Plan, sync_yaml: bool) -> str | None:
+    """Swap one document's item atoms, its raw_extraction mirror and its YAML.
+
+    Everything goes in one transaction with the new YAML's hash, so the DB, the
+    file and the hash agree or nothing changes. Returns None, or why the
+    document was left as it was.
     """
-    import yaml as _yaml
+    mirror = dict(plan.extraction)
+    mirror["line_items"] = plan.items
+    mirror["_pipeline"] = _PIPELINE
 
-    # 1. DB mirror (documents.raw_extraction)
-    updated = dict(extraction)
-    updated["line_items"] = new_line_items
-    updated["_pipeline"] = "reextract_merge_preserving"
-    with db.transaction() as cur:
+    def write_db(cur: Any) -> None:
+        _swap_item_atoms(db, plan.bundle_id, plan.atoms, cur)
         cur.execute(
             "UPDATE documents SET raw_extraction = ? WHERE id = ?",
-            (json.dumps(updated), document_id),
+            (json.dumps(mirror), plan.document_id),
         )
 
-    # 2. YAML store file (best-effort: keep all keys, replace line_items)
-    if not yaml_path:
-        return
-    path = Path(yaml_path)
-    if not path.exists():
-        logger.warning("reextract: yaml_path missing on disk, skipped: %s", yaml_path)
-        return
     try:
-        with open(path) as f:
-            doc = _yaml.safe_load(f) or {}
-        if not isinstance(doc, dict):
-            return
-        doc["line_items"] = new_line_items
-        doc["_pipeline"] = "reextract_merge_preserving"
-        with open(path, "w") as f:
-            _yaml.dump(doc, f, default_flow_style=False, allow_unicode=True)
-    except Exception as e:  # never let SSOT sync abort the re-extraction
-        logger.warning("reextract: YAML sync failed for %s: %s", yaml_path, e)
+        if plan.yaml_path and sync_yaml:
+            ok, why = confirmed_fields.rewrite_line_items(
+                db,
+                plan.document_id,
+                plan.items,
+                top={"_pipeline": _PIPELINE},
+                in_tx=write_db,
+            )
+            if not ok:
+                return f"YAML not synced ({why}); document left as it was"
+            plan.doc.yaml_synced = True
+        else:
+            with db.transaction() as cur:
+                write_db(cur)
+    except Exception as e:
+        logger.warning("reextract: document %s not changed: %s", plan.document_id, e)
+        return f"error, document left as it was: {e}"
+    return None
+
+
+_PIPELINE = "reextract_merge_preserving"
 
 
 def reextract_fact(
@@ -330,9 +460,7 @@ def reextract_fact(
     # Phase 1 -- gather per-document plans (calls the structurer, NO mutation).
     # A "plan" is an improving document whose re-extraction recovered strictly
     # more items than it currently has.
-    plans: list[
-        tuple[str, str, list[Atom], list[dict[str, Any]], dict[str, Any], str | None]
-    ] = []
+    plans: list[_Plan] = []
     for b in bundles:
         bundle_id = b["bundle_id"]
         document_id = b["document_id"]
@@ -360,22 +488,55 @@ def reextract_fact(
             doc_rec.skipped = f"structurer error: {e}"
             continue
 
-        new_items = structured.get("line_items") or []
-        new_atoms = _build_item_atoms(
-            document_id, new_items, currency, language, raw_text
+        new_items = [
+            dict(x) if isinstance(x, dict) else x
+            for x in (structured.get("line_items") or [])
+        ]
+        built = _build_item_atoms(document_id, new_items, currency, language, raw_text)
+
+        # What a person confirmed or removed on the old lines moves to the same
+        # item among the new ones (the YAML carries it, so a re-ingest keeps it).
+        built, carried, lost = _carry_confirmed(
+            _old_item_atoms(db, bundle_id),
+            new_items,
+            built,
+            currency,
+            language,
+            raw_text,
         )
-        doc_rec.items_after = len(new_atoms)
+        # A removed line the re-read still contains is not an item of the fact:
+        # count what the fact would show, so a read that only repeats the old
+        # lines (removed ones included) is no improvement.
+        doc_rec.items_after = sum(1 for _i, a in built if not a.data.get("excluded"))
 
         # Only act when re-extraction recovered MORE items than we already have
         # (never regress a fact by overwriting good items with a worse pass).
-        if len(new_atoms) <= before:
+        if doc_rec.items_after <= before:
             doc_rec.skipped = (
-                f"no improvement ({len(new_atoms)} <= {before} existing items)"
+                f"no improvement ({doc_rec.items_after} <= {before} existing items)"
+            )
+            continue
+
+        doc_rec.confirmed_carried, doc_rec.confirmed_lost = carried, lost
+        confirmed_here = doc_rec.confirmed_carried + len(doc_rec.confirmed_lost)
+
+        if not sync_yaml and confirmed_here:
+            doc_rec.skipped = (
+                f"{confirmed_here} confirmed or removed line(s): the YAML must be "
+                "synced, not skipped (--no-yaml-sync refused)"
             )
             continue
 
         plans.append(
-            (bundle_id, document_id, new_atoms, new_items, extraction or {}, yaml_path)
+            _Plan(
+                bundle_id,
+                document_id,
+                [a for _i, a in built],
+                new_items,
+                extraction or {},
+                yaml_path,
+                doc_rec,
+            )
         )
 
     result.would_change = bool(plans)
@@ -397,16 +558,23 @@ def reextract_fact(
     # Phase 2 -- apply. Delete the existing fact FIRST so its fact_items stop
     # referencing the old item atoms (FK), then swap atoms and re-collapse the
     # SAME cloud (preserves vendor_key + multi-doc membership, no re-formation).
+    # Each document is swapped together with its YAML and hash; one that cannot
+    # be synced is left as it was and reported, and the cloud is re-collapsed
+    # either way, which restores the deleted fact.
     assert cloud_id is not None  # guaranteed: plans require item-bearing bundles
     v2_store.delete_fact(db, fact_id)
-    for bundle_id, document_id, new_atoms, new_items, extraction, yaml_path in plans:
-        _swap_item_atoms(db, bundle_id, new_atoms)
-        if sync_yaml:
-            _sync_yaml(db, document_id, yaml_path, extraction, new_items)
+    for plan in plans:
+        why = _apply_plan(db, plan, sync_yaml)
+        if why:
+            plan.doc.skipped = why
+        else:
+            plan.doc.applied = True
+            if not plan.doc.yaml_synced and plan.yaml_path:
+                result.unsynced.append(plan.document_id)
 
     new_fact_id = recollapse_cloud(db, cloud_id)
     result.new_fact_id = new_fact_id
-    result.applied = True
+    result.applied = any(d.applied for d in result.documents)
     if new_fact_id:
         # recollapse_cloud re-derives vendor_key from the vendor atom via
         # make_vendor_key -- it does NOT apply the canonical-identity override

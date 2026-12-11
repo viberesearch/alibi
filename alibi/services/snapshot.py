@@ -154,6 +154,7 @@ def apply_changes(
 
     recorded = 0
     stamped_ids: set[str] = set()
+    confirmed: dict[str, list[str]] = {}
 
     for change in changes:
         _record_correction(
@@ -176,6 +177,10 @@ def apply_changes(
                     ("user_confirmed", 1.0, change["item_id"]),
                 )
             stamped_ids.add(change["item_id"])
+        if change["field"] in _CONFIRMABLE:
+            fields = confirmed.setdefault(change["item_id"], [])
+            if change["field"] not in fields:
+                fields.append(change["field"])
 
         # Sibling propagation for brand/category
         if change["field"] in ("brand", "category") and change["new_value"]:
@@ -196,4 +201,20 @@ def apply_changes(
             except Exception as e:
                 logger.debug("Sibling propagation skipped: %s", e)
 
+    if confirmed:
+        # Write the edited values into the YAMLs, so a re-ingest keeps them.
+        from alibi.services.confirmed_fields import persist_confirmed
+
+        try:
+            report = persist_confirmed(db, confirmed)
+            for item_id, reason in report.skipped:
+                logger.warning(
+                    "Edited item %s not written to its YAML: %s", item_id[:8], reason
+                )
+        except Exception:
+            logger.exception("Edited values not written to the YAMLs")
     return recorded
+
+
+# Tracked columns that a TablePlus edit confirms in the YAML.
+_CONFIRMABLE = ("brand", "category", "comparable_name")

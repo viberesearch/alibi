@@ -71,6 +71,7 @@ from alibi.services.dedup import (
 from alibi.services.identity import (
     get_identity,
     list_identities,
+    link_vendor_label,
     merge_vendors,
     resolve_vendor,
 )
@@ -231,6 +232,7 @@ __all__ = [
     "resolve_vendor",
     "list_identities",
     "get_identity",
+    "link_vendor_label",
     "merge_vendors",
     # enrichment review
     "get_review_queue",

@@ -25,6 +25,7 @@ line values that coincidentally sum closer, so we refuse to apply those.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from itertools import product
@@ -33,6 +34,8 @@ from typing import Any
 from alibi.clouds.correction import recollapse_cloud
 from alibi.db import v2_store
 from alibi.db.connection import DatabaseManager
+
+logger = logging.getLogger(__name__)
 
 _CENT = Decimal("0.01")
 
@@ -226,6 +229,8 @@ class ReconcileResult:
     new_fact_id: str | None = None
     applied: bool = False
     error: str | None = None
+    # Fixes not written to the YAML: (atom id, reason)
+    yaml_skipped: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def vendor_key_preserved(self) -> bool:
@@ -247,7 +252,8 @@ def _fact_item_lines(db: DatabaseManager, cloud_id: str) -> list[ReconcileLine]:
         f"FROM bundles b "
         f"JOIN bundle_atoms ba ON ba.bundle_id = b.id AND ba.role = 'basket_item' "
         f"JOIN atoms a ON a.id = ba.atom_id "
-        f"WHERE b.cloud_id = ? AND b.bundle_type IN ({placeholders})",
+        f"WHERE b.cloud_id = ? AND b.bundle_type IN ({placeholders}) "
+        f"AND COALESCE(json_extract(a.data,'$.excluded'), 0) != 1",
         (cloud_id, *_ITEM_BUNDLE_TYPES),
     )
     lines: list[ReconcileLine] = []
@@ -302,6 +308,31 @@ def reconcile_fact(
         result.error = "no item-bearing bundle"
         return result
 
+    # A tip a card slip added (its own item atom) is not a receipt line.
+    tip_row = db.fetchone(
+        "SELECT COALESCE(SUM(json_extract(a.data, '$.total_price')), 0) AS t "
+        "FROM bundles b JOIN bundle_atoms ba ON ba.bundle_id = b.id "
+        "JOIN atoms a ON a.id = ba.atom_id "
+        "WHERE b.cloud_id = ? AND a.atom_type = 'item' "
+        "AND json_extract(a.data, '$.tip') = 1",
+        (cloud_id,),
+    )
+    tip = _dec(tip_row["t"]) if tip_row else None
+    if tip:
+        total -= tip
+    # US sales tax is added on top of the lines: they sum to the total less it.
+    tax_row = db.fetchone(
+        "SELECT COALESCE(MAX(json_extract(a.data, '$.amount')), 0) AS t "
+        "FROM bundles b JOIN bundle_atoms ba ON ba.bundle_id = b.id "
+        "JOIN atoms a ON a.id = ba.atom_id "
+        "WHERE b.cloud_id = ? AND a.atom_type = 'tax' "
+        "AND json_extract(a.data, '$.type') = 'sales_tax'",
+        (cloud_id,),
+    )
+    sales_tax = _dec(tax_row["t"]) if tax_row else None
+    if sales_tax and sales_tax < total:
+        total -= sales_tax
+
     plan = plan_reconcile(lines, total)
     result.item_sum_before = plan.old_sum
     result.item_sum_after = plan.new_sum
@@ -331,6 +362,28 @@ def reconcile_fact(
     new_fact_id = recollapse_cloud(db, cloud_id)
     result.new_fact_id = new_fact_id
     result.applied = True
+    # Write the repaired totals into the YAML, so a re-ingest keeps them.
+    try:
+        from alibi.services.confirmed_fields import persist_reconciled
+
+        old_unit = {ln.atom_id: ln.unit_price for ln in lines}
+        report = persist_reconciled(
+            db,
+            [
+                (
+                    fix.atom_id,
+                    fix.old_total,
+                    old_unit.get(fix.atom_id),
+                    fix.new_total,
+                    fix.new_unit or fix.new_total,
+                )
+                for fix in plan.fixes
+            ],
+        )
+        result.yaml_skipped = report.skipped
+    except Exception:
+        logger.exception("Reconciled totals not written to the YAML")
+        result.yaml_skipped = [(fix.atom_id, "write failed") for fix in plan.fixes]
     if new_fact_id:
         with db.transaction() as cur:
             cur.execute(

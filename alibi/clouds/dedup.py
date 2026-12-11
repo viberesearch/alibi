@@ -15,20 +15,34 @@ and the two were merged, deleting the real one.
 So a candidate pair is auto-merged **only** when an independent signal
 corroborates that they are the same physical transaction:
 
-* one twin has zero line items (a poor/empty extraction — safe to drop), OR
-* their document perceptual hashes near-match (the same image re-ingested), OR
-* their item *price multisets* substantially overlap.
+* one twin has zero line items (a poor/empty extraction), and is not a card
+  slip, OR
+* their item *price multisets* substantially overlap on at least two distinct
+  prices.
+
+Both also require the event times, when both are known, to be within a few
+minutes: a second purchase of the same single item at the same shop hours later
+is not a duplicate. A perceptual-hash match is *not* a signal: dHash collides
+for white-paper phone photos of different receipts (measured on prod: 2,387 of
+2,402 pairs within distance 6 were different receipts). It only annotates a
+REVIEW reason.
 
 Price overlap is the workhorse: item *names* are garbled differently by OCR on
 each scan (``bazania`` vs ``bazanta``), but the printed prices are stable. On
 the confirmed regression pairs the price overlap is 0.71 and 1.00; on the known
 false pair it is 0.08 — so a 0.5 threshold separates them cleanly. Anything that
 does not clear the gate is flagged ``REVIEW`` rather than merged.
+
+Resolving a MERGE never deletes a purchase or a slip: by default the redundant
+twin's documents are attached to the keeper's cloud (both photos stay on one
+fact) and only the redundant fact row is dropped. Deleting the redundant
+document chain is an explicit opt-in (``delete_redundant=True``).
 """
 
 from __future__ import annotations
 
 import collections
+import json
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
@@ -46,10 +60,18 @@ from alibi.normalizers.vendors import normalize_vendor_slug
 # Min Jaccard overlap of the two item price multisets to call a pair duplicates.
 PRICE_OVERLAP_THRESHOLD = 0.5
 
-# Max Hamming distance between two 64-bit dHash strings to call them the same
-# image. dHash of distinct photos of the same receipt differs widely, so this
-# only fires on a literal re-ingest of the same file.
+# Max Hamming distance between two 64-bit dHash strings to treat two photos as
+# a duplicate-photo *candidate* (the readings must then agree, see
+# find_duplicate_photos) or to note similar photos in a REVIEW reason.
 PHASH_MAX_DISTANCE = 6
+
+# Two twins with known event times more than this many minutes apart are two
+# purchases, whatever their items look like.
+MAX_TIME_GAP_MINUTES = 5
+
+# A price-overlap MERGE needs at least this many distinct prices in common: a
+# one-item receipt's overlap equals its bucket key and corroborates nothing.
+MIN_SHARED_DISTINCT_PRICES = 2
 
 # Min SequenceMatcher ratio for two vendor registration IDs to be "compatible"
 # (tolerates a one-character OCR slip). Mirrors formation's fuzzy key threshold.
@@ -193,7 +215,37 @@ class FactDupInfo:
     currency: str | None
     n_items: int
     item_prices: list[Any] = field(default_factory=list)
+    # Items the owner confirmed (enrichment_source = 'user_confirmed'); a merge
+    # must never drop them.
+    n_confirmed: int = 0
     perceptual_hashes: list[str | None] = field(default_factory=list)
+    # Bundle types of the fact's cloud ("basket", "payment_record", ...).
+    bundle_types: list[str] = field(default_factory=list)
+
+    @property
+    def is_card_slip(self) -> bool:
+        """True when every bundle is a card slip (payment_record)."""
+        return bool(self.bundle_types) and all(
+            t == "payment_record" for t in self.bundle_types
+        )
+
+    @property
+    def has_card_slip(self) -> bool:
+        return "payment_record" in self.bundle_types
+
+
+def _minutes(value: str | None) -> int | None:
+    """Minutes since midnight of an ``HH:MM[:SS]`` string, or None."""
+    parts = str(value or "").strip().split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        hours, minutes = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hours < 24 and 0 <= minutes < 60):
+        return None
+    return hours * 60 + minutes
 
 
 def decide_duplicate(
@@ -201,24 +253,48 @@ def decide_duplicate(
     b: FactDupInfo,
     *,
     price_threshold: float = PRICE_OVERLAP_THRESHOLD,
-    phash_max_distance: int = PHASH_MAX_DISTANCE,
+    max_time_gap: int = MAX_TIME_GAP_MINUTES,
+    min_shared_prices: int = MIN_SHARED_DISTINCT_PRICES,
 ) -> tuple[DuplicateVerdict, str]:
     """Decide whether two candidate-duplicate facts may be auto-merged.
 
     Returns (verdict, reason). MERGE only when an independent signal
-    corroborates the duplicate; otherwise REVIEW.
+    corroborates the duplicate; otherwise REVIEW. A perceptual-hash match is
+    never a signal (it only annotates the REVIEW reason).
     """
+    ta, tb = _minutes(a.event_time), _minutes(b.event_time)
+    if ta is not None and tb is not None and abs(ta - tb) > max_time_gap:
+        return (
+            DuplicateVerdict.REVIEW,
+            f"event times {abs(ta - tb)} min apart (> {max_time_gap})",
+        )
+
     if a.n_items == 0 or b.n_items == 0:
+        empty = [f for f in (a, b) if f.n_items == 0]
+        if any(f.is_card_slip for f in empty):
+            return (
+                DuplicateVerdict.REVIEW,
+                "zero-item card-slip twin (join the clouds, do not delete)",
+            )
         return DuplicateVerdict.MERGE, "zero-item twin"
 
-    if phash_near_match(a.perceptual_hashes, b.perceptual_hashes, phash_max_distance):
-        return DuplicateVerdict.MERGE, "perceptual-hash match"
-
     overlap = price_multiset_overlap(a.item_prices, b.item_prices)
+    shared = set(price_multiset(a.item_prices) & price_multiset(b.item_prices))
+    similar = phash_near_match(a.perceptual_hashes, b.perceptual_hashes)
+    hint = "; photos look alike" if similar else ""
     if overlap >= price_threshold:
-        return DuplicateVerdict.MERGE, f"price overlap {overlap:.2f}"
+        if len(shared) >= min_shared_prices:
+            return DuplicateVerdict.MERGE, f"price overlap {overlap:.2f}"
+        return (
+            DuplicateVerdict.REVIEW,
+            f"price overlap {overlap:.2f} on {len(shared)} distinct price(s) "
+            f"(< {min_shared_prices}){hint}",
+        )
 
-    return DuplicateVerdict.REVIEW, f"price overlap {overlap:.2f} < {price_threshold}"
+    return (
+        DuplicateVerdict.REVIEW,
+        f"price overlap {overlap:.2f} < {price_threshold}{hint}",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +317,11 @@ class _ItemBundle:
     @property
     def n_items(self) -> int:
         return len(self.atoms)
+
+    @property
+    def n_confirmed(self) -> int:
+        """Item atoms a person confirmed (a ``confirmed`` mapping in the YAML)."""
+        return sum(1 for a in self.atoms if a.get("data", {}).get("confirmed"))
 
 
 @dataclass(frozen=True)
@@ -361,13 +442,20 @@ def select_item_atoms(
     # source bundle so downstream de-duplication can keep within-bundle repeats
     # while collapsing cross-bundle duplicates.
     item_bundles: list[_ItemBundle] = []
+    tip_atoms: list[dict[str, Any]] = []
     for b in bundles:
         bundle_id = b.get("bundle_id")
         atoms = [
             {**a, "_bundle_id": bundle_id}
             for a in b.get("atoms", [])
             if _is_item_atom(a)
+            and not _is_slip_junk_item(b, a)
+            and not a.get("data", {}).get("excluded")
         ]
+        # A card slip's tip item (v2_store.add_tip_atom) is never a duplicate
+        # of a receipt line: it is kept whatever the photos look like.
+        tip_atoms.extend(a for a in atoms if a.get("data", {}).get("tip"))
+        atoms = [a for a in atoms if not a.get("data", {}).get("tip")]
         if not atoms:
             continue
         prices = price_multiset(a.get("data", {}).get("total_price") for a in atoms)
@@ -386,22 +474,26 @@ def select_item_atoms(
             )
         )
 
-    # Keeper-best first: smallest coverage distance, then most items. Bundles
-    # with an unknown total (distance None) sort after, ranked by item count —
-    # which preserves the legacy "keep the richest" behaviour.
+    # Keeper-best first: smallest coverage distance, then the photo carrying
+    # confirmed lines (equal transcriptions: the person's work survives), then
+    # most items. Bundles with an unknown total (distance None) sort after,
+    # ranked the same way, which preserves the legacy "keep the richest"
+    # behaviour. Confirmation never outranks a better transcription.
     _far = Decimal("Infinity")
     item_bundles.sort(
         key=lambda ib: (
             ib.coverage_distance if ib.coverage_distance is not None else _far,
+            -ib.n_confirmed,
             -ib.n_items,
         )
     )
 
     if len(item_bundles) <= 1:
         # Fast path: nothing to dedup — keep every item atom.
-        return [a for ib in item_bundles for a in ib.atoms]
+        return [a for ib in item_bundles for a in ib.atoms] + tip_atoms
 
     kept: list[_ItemBundle] = []
+    dropped: list[_ItemBundle] = []
     for ib in item_bundles:
         is_duplicate = False
         for keeper in kept:
@@ -416,10 +508,88 @@ def select_item_atoms(
             if price_dup or signature_dup:
                 is_duplicate = True
                 break
-        if not is_duplicate:
+        if is_duplicate:
+            dropped.append(ib)
+        else:
             kept.append(ib)
 
-    return [a for ib in kept for a in ib.atoms]
+    _carry_confirmations(kept, dropped)
+    return [a for ib in kept for a in ib.atoms] + tip_atoms
+
+
+def _carry_confirmations(kept: list[_ItemBundle], dropped: list[_ItemBundle]) -> None:
+    """Move a person's confirmation from a dropped duplicate photo to the kept one.
+
+    A confirmed line of a dropped photo is matched to an unconfirmed line of a
+    kept photo with the same name and total (else the same total and one close
+    name). Each kept line takes one confirmation, so two same-name same-price
+    lines get only as many as were confirmed. The kept atom is replaced by a
+    copy carrying the ``confirmed`` mapping and the values it names; a line
+    that matches nothing is not invented.
+    """
+    pool = [(ib, i) for ib in kept for i in range(len(ib.atoms))]
+    for gone in dropped:
+        for atom in gone.atoms:
+            data = atom.get("data", {})
+            confirmed = data.get("confirmed")
+            if not confirmed:
+                continue
+            target = _matching_atom(data, pool)
+            if target is None:
+                continue
+            ib, i = target
+            pool.remove(target)
+            carried = {**ib.atoms[i].get("data", {}), "confirmed": dict(confirmed)}
+            for name in ("brand", "category"):
+                if name in confirmed:
+                    if confirmed[name]:
+                        carried[name] = confirmed[name]
+                    else:
+                        carried.pop(name, None)
+            ib.atoms[i] = {**ib.atoms[i], "data": carried}
+
+
+def _matching_atom(
+    data: dict[str, Any], pool: list[tuple[_ItemBundle, int]]
+) -> tuple[_ItemBundle, int] | None:
+    """The unconfirmed kept line that is this confirmed line, or None."""
+
+    def key(d: dict[str, Any]) -> str:
+        return str(d.get("name") or "").strip().casefold()
+
+    def total(d: dict[str, Any]) -> Decimal | None:
+        try:
+            return Decimal(str(d.get("total_price"))).quantize(Decimal("0.01"))
+        except InvalidOperation, ValueError:
+            return None
+
+    want = total(data)
+    if want is None:
+        return None
+    free = [
+        (ib, i)
+        for ib, i in pool
+        if not ib.atoms[i].get("data", {}).get("confirmed")
+        and total(ib.atoms[i].get("data", {})) == want
+    ]
+    same = [(ib, i) for ib, i in free if key(ib.atoms[i]["data"]) == key(data)]
+    if same:
+        return same[0]
+    close = [
+        (ib, i) for ib, i in free if _names_similar(key(ib.atoms[i]["data"]), key(data))
+    ]
+    return close[0] if len(close) == 1 else None
+
+
+def _names_similar(a: str, b: str) -> bool:
+    """Item names that are one line read twice (a cut or garbled spelling)."""
+    if not a or not b:
+        return False
+    return (
+        a.startswith(b)
+        or b.startswith(a)
+        or (SequenceMatcher(None, a, b).ratio() >= 0.75)
+    )
 
 
 # AtomType.ITEM may surface as the enum or its "item" value depending on the
@@ -436,6 +606,22 @@ def _is_item_atom(atom: dict[str, Any]) -> bool:
     return atom.get("atom_type") in _ITEM_ATOM_TYPES
 
 
+def _is_slip_junk_item(bundle: dict[str, Any], atom: dict[str, Any]) -> bool:
+    """A card slip's artifact "item" (commission line, amount row, bank text).
+
+    Only on a payment_record bundle and only when the name is junk by the
+    pipeline's own predicate: a one-item purchase typed payment_record keeps
+    its real product, and a tip atom has a real name.
+    """
+    if bundle.get("bundle_type") != "payment_record":
+        return False
+    from alibi.processing.pipeline import ProcessingPipeline
+
+    return ProcessingPipeline._is_slip_junk_name(
+        str(atom.get("data", {}).get("name") or "")
+    )
+
+
 # ---------------------------------------------------------------------------
 # Group discovery over the live fact table
 # ---------------------------------------------------------------------------
@@ -446,14 +632,21 @@ def _load_fact_info(db: DatabaseManager, fact_row: dict[str, Any]) -> FactDupInf
     fid = fact_row["id"]
     cloud_id = fact_row["cloud_id"]
     item_rows = db.fetchall(
-        "SELECT total_price FROM fact_items WHERE fact_id = ?", (fid,)
+        "SELECT total_price, enrichment_source FROM fact_items WHERE fact_id = ?",
+        (fid,),
     )
     prices = [r["total_price"] for r in item_rows]
+    n_confirmed = sum(
+        1 for r in item_rows if r["enrichment_source"] == "user_confirmed"
+    )
     phash_rows = db.fetchall(
         "SELECT DISTINCT d.perceptual_hash FROM documents d "
         "JOIN bundles b ON b.document_id = d.id "
         "WHERE b.cloud_id = ? AND d.perceptual_hash IS NOT NULL",
         (cloud_id,),
+    )
+    type_rows = db.fetchall(
+        "SELECT DISTINCT bundle_type FROM bundles WHERE cloud_id = ?", (cloud_id,)
     )
     total = _round_price(fact_row["total_amount"])
     return FactDupInfo(
@@ -467,7 +660,9 @@ def _load_fact_info(db: DatabaseManager, fact_row: dict[str, Any]) -> FactDupInf
         currency=fact_row["currency"],
         n_items=len(prices),
         item_prices=prices,
+        n_confirmed=n_confirmed,
         perceptual_hashes=[r["perceptual_hash"] for r in phash_rows],
+        bundle_types=[r["bundle_type"] for r in type_rows],
     )
 
 
@@ -543,7 +738,7 @@ def find_duplicate_groups(db: DatabaseManager) -> list[list[FactDupInfo]]:
 
 @dataclass
 class DuplicatePhoto:
-    """A document that is part of a near-duplicate-photo group."""
+    """A document that is part of a duplicate-photo pair."""
 
     document_id: str
     file_path: str | None
@@ -554,9 +749,10 @@ class DuplicatePhoto:
 
 @dataclass
 class DuplicatePhotoGroup:
-    """A set of documents whose photos perceptually near-match."""
+    """Two documents that are photos of one receipt (a pair, never a chain)."""
 
     documents: list[DuplicatePhoto] = field(default_factory=list)
+    evidence: str = ""  # why the pair is trusted: same file or agreeing readings
 
     @property
     def distinct_clouds(self) -> set[str]:
@@ -566,41 +762,62 @@ class DuplicatePhotoGroup:
     def collapsed_together(self) -> bool:
         """True when every document already resolves to one shared cloud.
 
-        Such a group is benign — formation/dedup already merged the duplicate.
-        A group spanning several clouds (or with unassigned documents) is the
-        actionable case: the same photo produced separate, un-merged facts.
+        Such a pair is benign: formation/dedup already merged the duplicate.
+        A pair spanning several clouds (or with unassigned documents) is the
+        actionable case: the same receipt produced separate, un-merged facts.
         """
         clouds = {d.cloud_id for d in self.documents}
         return len(clouds) == 1 and None not in clouds
+
+
+def _document_reading(raw: Any) -> tuple[str, dict[str, Any]]:
+    """The stored OCR text and the YAML anchors (total, date, time) of a document."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return "", {}
+    if not isinstance(raw, dict):
+        return "", {}
+    text = raw.get("raw_text") or ""
+    return (text if isinstance(text, str) else ""), raw
+
+
+def _readings_agree(
+    a: tuple[str, dict[str, Any]], b: tuple[str, dict[str, Any]]
+) -> bool:
+    """Whether two stored readings describe one document, checked both ways."""
+    from alibi.matching.same_document import compare
+
+    if not a[0] or not b[0]:
+        return False
+    return compare(a[0], b[0], a[1]).same and compare(b[0], a[0], b[1]).same
 
 
 def find_duplicate_photos(
     db: DatabaseManager,
     max_distance: int = PHASH_MAX_DISTANCE,
 ) -> list[DuplicatePhotoGroup]:
-    """Group documents whose stored perceptual hashes near-match.
+    """List pairs of documents that are photos of the same receipt (read-only).
 
-    Proactively surfaces duplicate photos straight from
-    ``documents.perceptual_hash`` instead of relying on the amount+date
-    coincidence that fact dedup needs — so a re-ingested or alternate-resolution
-    copy of a receipt is flagged even when the two scans' extractions diverged
-    enough that their facts never shared a ``(date, total)`` bucket.
+    A pair is reported when the two documents have the same file hash, or their
+    perceptual hashes are within ``max_distance`` *and* their stored OCR
+    readings agree (``same_document.compare``: total, date and time anchors,
+    no foreign dates, enough shared facts). A dHash near-match alone is not
+    evidence: on prod 2,387 of 2,402 pairs within distance 6 were different
+    receipts. Pairs are never chained into groups, so one lookalike cannot
+    pull unrelated receipts into a cluster.
 
-    Read-only. Returns groups of size >= 2 (most actionable first: groups that
-    span multiple clouds, then larger groups). NOTE: dHash near-match catches
-    near-identical images (re-ingests, alternate-resolution copies) but NOT a
-    fresh re-shoot of the same receipt from a different angle — those differ
-    widely in dHash and remain an amount+date / item-price concern for fact
-    dedup.
+    Most actionable first: pairs spanning several clouds, then the rest.
     """
     rows = db.fetchall(
-        "SELECT d.id AS id, d.file_path AS file_path, "
+        "SELECT d.id AS id, d.file_path AS file_path, d.file_hash AS file_hash, "
         "       d.perceptual_hash AS perceptual_hash, "
+        "       d.raw_extraction AS raw_extraction, "
         "       (SELECT b.cloud_id FROM bundles b "
         "        WHERE b.document_id = d.id AND b.cloud_id IS NOT NULL "
         "        LIMIT 1) AS cloud_id "
-        "FROM documents d "
-        "WHERE d.perceptual_hash IS NOT NULL AND d.perceptual_hash != ''",
+        "FROM documents d",
         (),
     )
     docs = [dict(r) for r in rows]
@@ -608,19 +825,27 @@ def find_duplicate_photos(
     if n < 2:
         return []
 
-    parent = list(range(n))
+    readings: dict[int, tuple[str, dict[str, Any]]] = {}
 
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
+    def reading(i: int) -> tuple[str, dict[str, Any]]:
+        if i not in readings:
+            readings[i] = _document_reading(docs[i]["raw_extraction"])
+        return readings[i]
 
+    pairs: list[tuple[int, int, str]] = []
     for i in range(n):
         for j in range(i + 1, n):
+            same_file = bool(docs[i]["file_hash"]) and (
+                docs[i]["file_hash"] == docs[j]["file_hash"]
+            )
+            if same_file:
+                pairs.append((i, j, "same file"))
+                continue
             d = hamming_distance(docs[i]["perceptual_hash"], docs[j]["perceptual_hash"])
-            if d is not None and d <= max_distance:
-                parent[find(i)] = find(j)
+            if d is None or d > max_distance:
+                continue
+            if _readings_agree(reading(i), reading(j)):
+                pairs.append((i, j, f"readings agree, photo distance {d}"))
 
     # Resolve each cloud's collapsed fact once.
     fact_by_cloud: dict[str, str] = {}
@@ -631,21 +856,21 @@ def find_duplicate_photos(
         if fact:
             fact_by_cloud[cloud_id] = fact["id"]
 
-    buckets: dict[int, list[DuplicatePhoto]] = {}
-    for i, doc in enumerate(docs):
-        buckets.setdefault(find(i), []).append(
-            DuplicatePhoto(
-                document_id=doc["id"],
-                file_path=doc["file_path"],
-                perceptual_hash=doc["perceptual_hash"],
-                cloud_id=doc["cloud_id"],
-                fact_id=fact_by_cloud.get(doc["cloud_id"]) if doc["cloud_id"] else None,
-            )
+    def photo(i: int) -> DuplicatePhoto:
+        doc = docs[i]
+        return DuplicatePhoto(
+            document_id=doc["id"],
+            file_path=doc["file_path"],
+            perceptual_hash=doc["perceptual_hash"],
+            cloud_id=doc["cloud_id"],
+            fact_id=fact_by_cloud.get(doc["cloud_id"]) if doc["cloud_id"] else None,
         )
 
-    groups = [DuplicatePhotoGroup(documents=g) for g in buckets.values() if len(g) > 1]
-    # Most actionable first: multi-cloud groups, then larger groups.
-    groups.sort(key=lambda g: (g.collapsed_together, -len(g.documents)))
+    groups = [
+        DuplicatePhotoGroup(documents=[photo(i), photo(j)], evidence=why)
+        for i, j, why in pairs
+    ]
+    groups.sort(key=lambda g: g.collapsed_together)
     return groups
 
 
@@ -654,9 +879,10 @@ def find_duplicate_photos(
 # ---------------------------------------------------------------------------
 
 
-def _keeper_sort_key(f: FactDupInfo) -> tuple[int, int, str]:
-    """Richest first: most items, then has-event_time, then stable id."""
-    return (-f.n_items, 0 if f.event_time else 1, f.fact_id)
+def _keeper_sort_key(f: FactDupInfo) -> tuple[int, int, int, str]:
+    """Owner work first, then richest: owner-confirmed items, most items,
+    has-event_time, stable id."""
+    return (-f.n_confirmed, -f.n_items, 0 if f.event_time else 1, f.fact_id)
 
 
 @dataclass
@@ -686,19 +912,29 @@ class DedupReport:
         return len(self.review)
 
 
-def dedup_pass(db: DatabaseManager, *, apply: bool = False) -> DedupReport:
+def dedup_pass(
+    db: DatabaseManager, *, apply: bool = False, delete_redundant: bool = False
+) -> DedupReport:
     """Find duplicate facts and (optionally) resolve the safe ones.
 
     Each non-keeper fact in a group is compared against the group's richest
-    (keeper) fact. A MERGE verdict resolves the duplicate by deleting the
-    *redundant* twin (its fact and source-document chain) while leaving the
-    keeper fact untouched; REVIEW verdicts are reported only.
+    (keeper) fact. A MERGE verdict resolves the duplicate; REVIEW verdicts are
+    reported only.
 
-    Why delete rather than re-collapse the two bundles into one cloud: surgical
-    fact edits decouple ``fact_items`` from their bundle's item atoms (a fixed
-    fact can have many items over a bundle with one stale atom). Re-collapsing
-    such a keeper would regenerate items from the stale atoms and silently lose
-    the correction. Deleting the redundant twin preserves the keeper exactly.
+    By default a MERGE *attaches* the redundant twin's documents to the keeper's
+    cloud and drops only the redundant fact row, so both photos (and any card
+    slip) stay on one fact and no document is deleted. A pair where either twin
+    carries owner-confirmed items keeps those on the keeper (the sort key puts
+    that twin first) and is sent to review when both do. With
+    ``delete_redundant`` the
+    redundant document chain is deleted as well; that is refused (reported for
+    review) when the redundant twin holds a card slip the keeper lacks.
+
+    Why the keeper fact is left alone rather than re-collapsed: surgical fact
+    edits decouple ``fact_items`` from their bundle's item atoms (a fixed fact
+    can have many items over a bundle with one stale atom). Re-collapsing such
+    a keeper would regenerate items from the stale atoms and silently lose the
+    correction.
 
     Idempotent: a clean corpus yields an empty report. ``apply=False`` mutates
     nothing.
@@ -709,12 +945,29 @@ def dedup_pass(db: DatabaseManager, *, apply: bool = False) -> DedupReport:
         keeper = ordered[0]
         for redundant in ordered[1:]:
             verdict, reason = decide_duplicate(keeper, redundant)
+            if verdict is DuplicateVerdict.MERGE and redundant.n_confirmed:
+                # A merge drops the redundant fact's items. The sort key puts
+                # the twin with the most owner-confirmed items first, so a
+                # confirmed redundant twin means both carry owner work.
+                verdict = DuplicateVerdict.REVIEW
+                reason = "both twins carry owner-confirmed items"
+            if (
+                verdict is DuplicateVerdict.MERGE
+                and delete_redundant
+                and redundant.has_card_slip
+                and not keeper.has_card_slip
+            ):
+                verdict = DuplicateVerdict.REVIEW
+                reason = "redundant twin holds a card slip; not deleted"
             action = DedupAction(
                 verdict=verdict, reason=reason, keeper=keeper, redundant=redundant
             )
             if verdict is DuplicateVerdict.MERGE:
                 if apply:
-                    _delete_redundant(db, redundant)
+                    if delete_redundant:
+                        _delete_redundant(db, redundant)
+                    else:
+                        _attach_redundant(db, keeper, redundant)
                     action.applied = True
                 report.resolved.append(action)
             else:
@@ -730,6 +983,51 @@ def _documents_for_cloud(db: DatabaseManager, cloud_id: str) -> list[str]:
         (cloud_id,),
     )
     return [r["id"] for r in rows]
+
+
+def _attach_redundant(
+    db: DatabaseManager, keeper: FactDupInfo, redundant: FactDupInfo
+) -> None:
+    """Move the redundant twin's bundles into the keeper's cloud, drop its fact.
+
+    Nothing is deleted but the redundant fact row (and its items) and its now
+    empty cloud: both documents stay attached to the keeper's cloud, and the
+    keeper fact is not re-collapsed, so its items survive exactly. The pass
+    keeps owner-confirmed items on the keeper and sends pairs where both twins
+    carry them to review, so no owner work is dropped. The keeper's status is
+    re-derived (column only). Annotations
+    on the redundant fact move to the keeper fact. A later re-collapse of the
+    cloud keeps one basket per physical receipt (``select_item_atoms``).
+    """
+    from alibi.db import v2_store
+    from alibi.services.query import delete_fact
+
+    bundles = db.fetchall(
+        "SELECT id FROM bundles WHERE cloud_id = ?", (redundant.cloud_id,)
+    )
+    for row in bundles:
+        v2_store.move_bundle_to_cloud(db, row["id"], keeper.cloud_id)
+    v2_store.migrate_fact_annotations(db, redundant.fact_id, keeper.fact_id)
+    delete_fact(db, redundant.fact_id)
+    _refresh_keeper_status(db, keeper)
+
+
+def _refresh_keeper_status(db: DatabaseManager, keeper: FactDupInfo) -> None:
+    """Re-derive the keeper's status after documents joined its cloud.
+
+    The cloud now holds the twin's documents (one may be flagged for review, or
+    a card slip); only the status column is written, never the items.
+    """
+    from alibi.clouds.review import recomputed_status
+
+    status = recomputed_status(db, keeper.cloud_id, keeper.fact_id)
+    if status is None:
+        return
+    with db.transaction() as cursor:
+        cursor.execute(
+            "UPDATE facts SET status = ? WHERE id = ? AND status != ?",
+            (status.value, keeper.fact_id, status.value),
+        )
 
 
 def _delete_redundant(db: DatabaseManager, redundant: FactDupInfo) -> None:

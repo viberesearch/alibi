@@ -61,7 +61,7 @@ def match_by_barcode(
     rows = conn.execute(
         "SELECT fi.id, fi.name, fi.brand, fi.category, fi.comparable_name, "
         "fi.enrichment_source, fi.enrichment_confidence, f.vendor_key "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE fi.barcode = ? "
         "ORDER BY fi.enrichment_confidence DESC NULLS LAST",
@@ -162,12 +162,12 @@ def match_all_barcodes(
     # Find barcodes with unenriched items that also have enriched siblings
     rows = conn.execute(
         "SELECT DISTINCT fi.barcode "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "WHERE fi.barcode IS NOT NULL AND fi.barcode != '' "
         "AND (fi.brand IS NULL OR fi.brand = '' "
         "     OR fi.category IS NULL OR fi.category = '') "
         "AND fi.barcode IN ("
-        "  SELECT fi2.barcode FROM fact_items fi2 "
+        "  SELECT fi2.barcode FROM reliable_fact_items fi2 "
         "  WHERE fi2.barcode = fi.barcode "
         "  AND (fi2.brand IS NOT NULL AND fi2.brand != '')"
         ") "
@@ -200,12 +200,12 @@ def get_barcode_coverage(db: DatabaseManager) -> dict[str, int]:
     conn = db.get_connection()
 
     total = conn.execute(
-        "SELECT COUNT(*) as cnt FROM fact_items "
+        "SELECT COUNT(*) as cnt FROM reliable_fact_items "
         "WHERE barcode IS NOT NULL AND barcode != ''"
     ).fetchone()["cnt"]
 
     enriched = conn.execute(
-        "SELECT COUNT(*) as cnt FROM fact_items "
+        "SELECT COUNT(*) as cnt FROM reliable_fact_items "
         "WHERE barcode IS NOT NULL AND barcode != '' "
         "AND brand IS NOT NULL AND brand != ''"
     ).fetchone()["cnt"]
@@ -213,7 +213,7 @@ def get_barcode_coverage(db: DatabaseManager) -> dict[str, int]:
     # Barcodes appearing at 2+ different vendors
     cross_vendor = conn.execute(
         "SELECT COUNT(*) as cnt FROM ("
-        "  SELECT fi.barcode FROM fact_items fi "
+        "  SELECT fi.barcode FROM reliable_fact_items fi "
         "  JOIN facts f ON fi.fact_id = f.id "
         "  WHERE fi.barcode IS NOT NULL AND fi.barcode != '' "
         "  GROUP BY fi.barcode "
@@ -223,11 +223,11 @@ def get_barcode_coverage(db: DatabaseManager) -> dict[str, int]:
 
     # Items that could be enriched via cross-vendor matching
     matchable = conn.execute(
-        "SELECT COUNT(*) as cnt FROM fact_items fi "
+        "SELECT COUNT(*) as cnt FROM reliable_fact_items fi "
         "WHERE fi.barcode IS NOT NULL AND fi.barcode != '' "
         "AND (fi.brand IS NULL OR fi.brand = '') "
         "AND fi.barcode IN ("
-        "  SELECT fi2.barcode FROM fact_items fi2 "
+        "  SELECT fi2.barcode FROM reliable_fact_items fi2 "
         "  WHERE fi2.barcode = fi.barcode "
         "  AND fi2.brand IS NOT NULL AND fi2.brand != ''"
         ")"

@@ -1,5 +1,6 @@
 """Tests for processing modules."""
 
+import hashlib
 import tempfile
 from datetime import date, datetime
 from pathlib import Path
@@ -42,7 +43,9 @@ class TestProcessGroupYamlCacheRegression:
             "document_type": "receipt",
             "line_items": [{"name": "Item A", "total_price": "42.50"}],
         }
-        cached_meta = {"version": 5, "file_hash": "hash123"}
+        # A group YAML records the combined hash of its pages' hashes.
+        combined = hashlib.sha256(b"hash123").hexdigest()
+        cached_meta = {"version": 5, "file_hash": combined}
 
         with (
             patch(
@@ -85,6 +88,72 @@ class TestProcessGroupYamlCacheRegression:
 
         assert result.success is True
         assert result.extracted_data is not None
+
+
+class TestExtractionFailureReporting:
+    """A failed extraction is an error result, not a processed document."""
+
+    @staticmethod
+    def _write_image(path: Path) -> Path:
+        from PIL import Image
+
+        Image.new("RGB", (40, 40), "white").save(path, "JPEG")
+        return path
+
+    def test_process_file_reports_vision_error(
+        self, db_manager, tmp_path: Path
+    ) -> None:
+        from alibi.extraction.vision import VisionExtractionError
+        from alibi.processing.pipeline import ProcessingPipeline
+
+        pipeline = ProcessingPipeline(db=db_manager)
+        img = self._write_image(tmp_path / "bad.jpg")
+
+        with patch(
+            "alibi.processing.pipeline.extract_from_image",
+            side_effect=VisionExtractionError("No JSON found in response: "),
+        ):
+            result = pipeline.process_file(img)
+
+        assert result.success is False
+        assert result.document_id is None
+        assert result.error is not None
+        assert "Extraction failed" in result.error
+        assert "No JSON found in response" in result.error
+
+    def test_process_file_empty_extraction_is_error(
+        self, db_manager, tmp_path: Path
+    ) -> None:
+        from alibi.processing.pipeline import ProcessingPipeline
+
+        pipeline = ProcessingPipeline(db=db_manager)
+        img = self._write_image(tmp_path / "empty.jpg")
+
+        with patch("alibi.processing.pipeline.extract_from_image", return_value={}):
+            result = pipeline.process_file(img)
+
+        assert result.success is False
+        assert "no data extracted" in (result.error or "")
+
+    def test_process_group_reports_vision_error(
+        self, db_manager, tmp_path: Path
+    ) -> None:
+        from alibi.extraction.vision import VisionExtractionError
+        from alibi.processing.pipeline import ProcessingPipeline
+
+        pipeline = ProcessingPipeline(db=db_manager)
+        group = tmp_path / "grp"
+        group.mkdir()
+        pages = [self._write_image(group / f"p{i}.jpg") for i in (1, 2)]
+
+        with patch(
+            "alibi.processing.pipeline.extract_from_images",
+            side_effect=VisionExtractionError("Invalid JSON in response: x"),
+        ):
+            result = pipeline.process_document_group(group, pages)
+
+        assert result.success is False
+        assert "Invalid JSON in response" in (result.error or "")
 
 
 class TestSupportedFiles:
@@ -627,6 +696,54 @@ class TestDateDisambiguationChokepoint:
         }
         p._strip_pipeline_meta(data, src)
         assert data["date"] == "2025-03-04"
+        p.close()
+
+    def test_country_convention_decides_through_the_chokepoint(self, tmp_path):
+        """A Cyprus receipt photographed months later keeps its DD/MM date;
+        the same token without a country follows the file date."""
+        import os
+
+        p = self._pipeline()
+        src = tmp_path / "IMG_TEST.jpg"
+        src.write_bytes(b"x")
+        mtime = datetime(2026, 5, 10, 12, 0).timestamp()
+        os.utime(src, (mtime, mtime))
+
+        def run(country):
+            data = {
+                "date": "05/02/2026",
+                "raw_text": "SHOP\n05/02/2026\nTOTAL 5.00",
+                "_two_stage_confidence": 0.9,
+            }
+            if country:
+                data["country"] = country
+                data["country_basis"] = "document"
+            p._strip_pipeline_meta(data, src)
+            from alibi.normalizers.dates import parse_date
+
+            return parse_date(data["date"]).isoformat()
+
+        assert run("CY") == "2026-02-05"
+        assert run(None) == "2026-05-02"
+        p.close()
+
+    def test_ocr_provenance_moved_into_meta(self):
+        """_ocr_model/_ocr_route are popped from the extraction so they reach
+        _meta (not the YAML body); extractions without them leave both None."""
+        p = self._pipeline()
+        data = {
+            "raw_text": "SHOP\nTOTAL 5.00",
+            "_two_stage_confidence": 0.9,
+            "_ocr_model": "qwen3-vl:30b",
+            "_ocr_route": "fallback_crop_tiled",
+        }
+        meta = p._strip_pipeline_meta(data)
+        assert meta.ocr_model == "qwen3-vl:30b"
+        assert meta.ocr_route == "fallback_crop_tiled"
+        assert "_ocr_model" not in data and "_ocr_route" not in data
+
+        meta = p._strip_pipeline_meta({"raw_text": "x", "_two_stage_confidence": 0.9})
+        assert meta.ocr_model is None and meta.ocr_route is None
         p.close()
 
     def test_iso_date_untouched_via_chokepoint(self, tmp_path):

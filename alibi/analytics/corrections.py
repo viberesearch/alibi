@@ -69,7 +69,7 @@ def _load_correction_events(db: Any, limit: int = 1000) -> list[dict[str, Any]]:
                     LIMIT 1),
                    f.vendor_key
                ) as vendor_name
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         JOIN facts f ON fi.fact_id = f.id
         WHERE fi.enrichment_source = 'user_confirmed'
         ORDER BY fi.id
@@ -111,7 +111,7 @@ def _load_correction_events(db: Any, limit: int = 1000) -> list[dict[str, Any]]:
                     LIMIT 1),
                    f.vendor_key
                ) as vendor_name
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         JOIN facts f ON fi.fact_id = f.id
         WHERE fi.enrichment_source IN ('cloud_refined', 'llm_inference')
         AND fi.enrichment_confidence < 0.7
@@ -230,7 +230,7 @@ def build_confusion_matrix(
     cat_corrections: Counter[str] = Counter()
 
     all_items = db.fetchall(
-        "SELECT category, COUNT(*) FROM fact_items "
+        "SELECT category, COUNT(*) FROM reliable_fact_items "
         "WHERE category IS NOT NULL GROUP BY category",
         (),
     )

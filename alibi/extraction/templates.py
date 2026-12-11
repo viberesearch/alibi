@@ -578,7 +578,7 @@ def derive_vendor_default_category(
     """
     rows = db.fetchall(
         "SELECT fi.category, COUNT(*) AS cnt "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE f.vendor_key = ? AND fi.category IS NOT NULL "
         "AND fi.category != '' "
@@ -663,6 +663,26 @@ def save_vendor_template(
     )
 
 
+def identity_holds_registration(
+    db: Any,
+    identity_id: str,
+    registrations: list[str | None],
+) -> bool:
+    """Whether the identity carries one of these registration IDs.
+
+    Used to tell an identity found by a registration (printed on the document,
+    or set in the folder's vendor config) from one found only by a name hint or
+    map coordinates, which are evidence for parser hints and nothing more.
+    """
+    from alibi.identities.matching import _registration_matches
+    from alibi.identities.store import get_identity
+
+    identity = get_identity(db, identity_id)
+    if not identity:
+        return False
+    return any(r and _registration_matches(identity, r) for r in registrations)
+
+
 def load_vendor_details(
     db: Any,
     identity_id: str,
@@ -683,42 +703,154 @@ def load_vendor_details(
     return details
 
 
+# identity detail key -> the vendor atom's key
+_DETAIL_ATOM_KEY = {
+    "address": "address",
+    "phone": "phone",
+    "website": "website",
+    "legal_name": "legal_name",
+    "vat": "vat_number",
+    "tax_id": "tax_id",
+}
+
+
+def clean_vendor_detail(name: str, value: Any) -> str | None:
+    """A vendor detail fit to store, or None.
+
+    A website is never an email address, a phone has at least six digits and
+    is not a placeholder of one repeated digit (``+357 000 000-00-00``).
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if name == "website" and "@" in text:
+        return None
+    if name == "phone":
+        digits = [c for c in text if c.isdigit()]
+        if len(digits) < 6:
+            return None
+        repeated = max(digits.count(d) for d in set(digits))
+        if repeated >= max(7, len(digits) - 3):
+            return None
+    return text
+
+
+def _address_stays(stored: str | None, printed: list[str]) -> bool:
+    """Whether the printed addresses must not decide the identity's address.
+
+    True when they name different branches (a chain: no vote picks one), or
+    when the stored address is printed by no document and is another branch
+    than the one they name. The stored address then stays as it is.
+    """
+    from alibi.normalizers.addresses import branch_clusters, same_branch
+
+    if len(branch_clusters(printed)) > 1:
+        return True
+    return bool(
+        stored
+        and printed
+        and stored not in printed
+        and not same_branch(stored, printed[0])
+    )
+
+
+def refresh_vendor_details(
+    db: Any,
+    identity_id: str,
+    current: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Recompute an identity's stored vendor details from printed values.
+
+    Per detail the most frequent value among the vendor atoms of the identity's
+    documents (found through its vendor keys, not through names), with the
+    document being ingested (``current``, the values printed on it) as one more
+    vote; a tie keeps the stored value, then goes to the earliest document, so a
+    single new misread never replaces a value an earlier document printed. One
+    OCR misread among several documents never sticks. A detail no document
+    prints keeps its stored value when that is still fit to store. An address is
+    folded out of mixed scripts (as the atom's is) before it is counted, and is
+    stored only while the documents agree on one branch
+    (:func:`alibi.normalizers.addresses.same_branch`): when a chain prints
+    different branches' addresses, the stored address stays as it is and none is
+    chosen by vote.
+
+    Returns the stored details.
+    """
+    from alibi.db import v2_store
+    from alibi.identities.store import get_identity, update_identity
+    from alibi.normalizers.scripts import fold_mixed_script_tokens
+
+    identity = get_identity(db, identity_id)
+    if not identity:
+        return {}
+
+    keys = [
+        str(m["value"])
+        for m in identity.get("members", [])
+        if m["member_type"] == "vendor_key" and m["value"]
+    ]
+    votes = v2_store.get_vendor_detail_votes(db, keys)
+
+    metadata = identity.get("metadata") or {}
+    existing = metadata.get(_VENDOR_DETAILS_KEY, {})
+    current = current or {}
+
+    merged: dict[str, str] = {}
+    for name, atom_key in _DETAIL_ATOM_KEY.items():
+        tally: dict[str, tuple[int, str]] = {}
+        for raw, (count, latest) in votes.get(atom_key, {}).items():
+            value = clean_vendor_detail(name, raw)
+            if value:
+                n, d = tally.get(value, (0, ""))
+                tally[value] = (n + count, max(d, latest))
+        printed = current.get(name)
+        if name == "address" and printed:
+            printed = fold_mixed_script_tokens(str(printed))
+        printed = clean_vendor_detail(name, printed)
+        if printed:
+            n, _d = tally.get(printed, (0, ""))
+            tally[printed] = (n + 1, "9999")  # the newest document
+        stored = clean_vendor_detail(name, existing.get(name))
+        if name == "address" and _address_stays(stored, list(tally)):
+            if stored:
+                merged[name] = stored
+            continue
+        if tally:
+            merged[name] = min(
+                tally,
+                key=lambda v: (-tally[v][0], v != stored, tally[v][1]),
+            )
+            continue
+        kept = clean_vendor_detail(name, existing.get(name))
+        if kept:
+            merged[name] = kept
+
+    if merged == existing:
+        return merged
+    metadata[_VENDOR_DETAILS_KEY] = merged
+    update_identity(db, identity_id, metadata=metadata)
+    logger.info(
+        f"Refreshed vendor details for {identity.get('canonical_name', '?')}: "
+        f"{list(merged.keys())}"
+    )
+    return merged
+
+
 def save_vendor_details(
     db: Any,
     identity_id: str,
     details: dict[str, str],
 ) -> None:
-    """Save vendor contact details to identity metadata.
+    """Store the vendor details printed on a document on its identity.
 
-    Read-modify-write to preserve other metadata fields.
-    Only stores non-empty values from the allowed field set.
+    ``details`` are values the document itself prints (never values filled in
+    from history); they count as one vote in ``refresh_vendor_details``.
+    Preserves other metadata fields.
     """
-    from alibi.identities.store import get_identity, update_identity
-
-    identity = get_identity(db, identity_id)
-    if not identity:
-        return
-
-    # Filter to known fields, skip empty values
     clean = {k: v for k, v in details.items() if k in _VENDOR_DETAIL_FIELDS and v}
     if not clean:
         return
-
-    metadata = identity.get("metadata") or {}
-    existing = metadata.get(_VENDOR_DETAILS_KEY, {})
-
-    # Merge: new values fill gaps, don't overwrite existing
-    merged = dict(existing)
-    for k, v in clean.items():
-        if k not in merged or not merged[k]:
-            merged[k] = v
-
-    metadata[_VENDOR_DETAILS_KEY] = merged
-    update_identity(db, identity_id, metadata=metadata)
-    logger.info(
-        f"Saved vendor details for {identity.get('canonical_name', '?')}: "
-        f"{list(merged.keys())}"
-    )
+    refresh_vendor_details(db, identity_id, clean)
 
 
 def _infer_date_format_from_correction(

@@ -137,7 +137,7 @@ def _is_shopping_vendor(db: "DatabaseManager", fact_ids: list[str]) -> bool:
     placeholders = ",".join("?" for _ in fact_ids)
     row = db.fetchone(
         f"""SELECT COUNT(*) AS n_items
-            FROM fact_items
+            FROM reliable_fact_items
             WHERE fact_id IN ({placeholders})
               AND (category != 'Non_Item' OR category IS NULL)
               AND (category_path NOT LIKE 'adjustment%' OR category_path IS NULL)""",

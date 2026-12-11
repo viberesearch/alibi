@@ -8,6 +8,8 @@ from unittest.mock import MagicMock
 import pytest
 
 os.environ["ALIBI_TESTING"] = "1"
+# Tests never run the host OCR engine unless they opt in (macOS dev machines).
+os.environ.setdefault("ALIBI_APPLE_VISION_ENABLED", "false")
 
 from alibi.config import Config, reset_config
 from alibi.db.connection import DatabaseManager

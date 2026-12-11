@@ -262,7 +262,7 @@ def item_frequency(
     )
 
     for f in facts:
-        fact_items = v2_store.get_fact_items(db, f["id"])
+        fact_items = v2_store.get_reliable_fact_items(db, f["id"])
         vendor = f.get("vendor") or "Unknown"
 
         for item in fact_items:

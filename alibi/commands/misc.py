@@ -815,8 +815,6 @@ def review(threshold: float, edit: bool) -> None:
         f"(threshold={threshold}):\n"
     )
 
-    from alibi.extraction.yaml_cache import get_yaml_path
-
     table = Table(show_header=True, header_style="bold")
     table.add_column("File", style="cyan", no_wrap=True)
     table.add_column("Confidence", justify="right")
@@ -834,10 +832,15 @@ def review(threshold: float, edit: bool) -> None:
     console.print(table)
 
     if edit:
+        from alibi.services.ingestion import find_document_yaml
+
         editor = os.environ.get("EDITOR", "vi")
-        for source_path, _meta in flagged:
-            yaml_path = get_yaml_path(source_path)
-            if not yaml_path.exists():
+        db_instance = get_db()
+        for source_path, meta in flagged:
+            yaml_path = find_document_yaml(
+                db_instance, source_path, is_group=bool(meta.get("is_group"))
+            )
+            if yaml_path is None:
                 console.print(f"[yellow]No YAML for {source_path.name}[/yellow]")
                 continue
             console.print(f"\nOpening [cyan]{yaml_path.name}[/cyan] ...")

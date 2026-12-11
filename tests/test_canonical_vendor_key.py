@@ -70,6 +70,24 @@ class TestPickCanonicalVat:
         result = _pick_canonical_vat(["US12345N", "12345N"])
         assert result == "12345N"  # shorter bare number
 
+    def test_dropped_digit_loses_to_valid_format(self):
+        """A misread with a digit missing fails the CY format (8 digits + letter)."""
+        assert _pick_canonical_vat(["CY1043131S", "CY10431313S"]) == "CY10431313S"
+        assert _pick_canonical_vat(["CY10431313S", "CY1043131S"]) == "CY10431313S"
+
+    def test_more_documents_win_between_equal_formats(self):
+        """Two numbers of unknown format: the one on more documents."""
+        counts = {"7701234567": 1, "7701234568": 9}
+        assert _pick_canonical_vat(list(counts), counts) == "7701234568"
+
+    def test_junk_member_is_never_the_key(self):
+        assert _pick_canonical_vat(["null", "CY10431313S"]) == "CY10431313S"
+        assert _pick_canonical_vat(["N/A", "CY1043131S"]) == "CY1043131S"
+
+    def test_format_beats_document_count(self):
+        counts = {"CY1043131S": 9, "CY10431313S": 1}
+        assert _pick_canonical_vat(list(counts), counts) == "CY10431313S"
+
 
 class TestGetCanonicalVendorKey:
     """Integration tests with real DB."""

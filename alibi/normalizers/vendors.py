@@ -182,7 +182,9 @@ _PAYMENT_INTERMEDIARY_RE = re.compile(
     r"|\bВТБ\b"
     r"|\bГАЗПРОМБАНК\b"
     r"|\bРАЙФФАЙЗЕН(?:БАНК)?\b"
-    r"|\bРОСБАНК\b",
+    r"|\bРОСБАНК\b"
+    r"|\bБСПБ\b"
+    r"|\bБАНК\s+САНКТ[-\s]ПЕТЕРБУРГ\b",
     re.IGNORECASE,
 )
 
@@ -324,3 +326,199 @@ def normalize_vendor_slug(name: str) -> str:
     # Remove all punctuation and whitespace
     result = _SLUG_STRIP_PATTERN.sub("", result)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Generic legal names
+# ---------------------------------------------------------------------------
+
+# Legal-form words that name no merchant on their own: RU/KZ entity forms and
+# the sole-trader marker (Cyrillic and transliterated), plus the Latin suffixes.
+_LEGAL_FORM_WORDS = frozenset(
+    {
+        "ооо",
+        "зао",
+        "оао",
+        "пао",
+        "ао",
+        "тоо",
+        "ип",
+        "индивидуальный",
+        "предприниматель",
+        "ooo",
+        "zao",
+        "oao",
+        "pao",
+        "ao",
+        "too",
+        "ip",
+    }
+    | set(_LEGAL_SUFFIXES)
+)
+# Descriptive words that many unrelated merchants use as their whole name
+# ("ООО Торговый дом", "ООО Магазин", "Mini Market"). They do not count towards
+# a distinctive name either.
+_GENERIC_DESCRIPTOR_WORDS = frozenset(
+    {
+        "торговый",
+        "торговая",
+        "торговое",
+        "дом",
+        "компания",
+        "фирма",
+        "группа",
+        "сеть",
+        "магазин",
+        "магазины",
+        "маркет",
+        "минимаркет",
+        "супермаркет",
+        "гипермаркет",
+        "универсам",
+        "универмаг",
+        "продукты",
+        "продуктовый",
+        "продовольственный",
+        "товары",
+        "trade",
+        "trading",
+        "market",
+        "markets",
+        "minimarket",
+        "supermarket",
+        "hypermarket",
+        "mini",
+        "super",
+        "shop",
+        "store",
+        "stores",
+        "company",
+        "group",
+        "holding",
+        "enterprises",
+        "services",
+    }
+)
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_MIN_DISTINCTIVE_SLUG_LEN = 4
+
+
+def has_legal_form(name: str | None) -> bool:
+    """Whether a name carries a legal-form word ("SPLASH TG LTD", "ООО Ромашка").
+
+    Card slips often print the company's legal name where the receipt prints
+    the trade name, so two different names are expected then.
+    """
+    words = re.findall(r"[^\W_]+", (name or "").lower().replace(".", ""))
+    return any(w in _UNAMBIGUOUS_LEGAL_FORMS for w in words)
+
+
+# Legal-form words that are not also everyday words or initials ("AS", "CO").
+_UNAMBIGUOUS_LEGAL_FORMS = frozenset(
+    "ltd limited llc inc incorporated corp corporation gmbh plc sarl srl "
+    "ike επε αε εε ооо зао оао пао тоо ип".split()
+)
+
+
+def is_generic_legal_name(name: str | None) -> bool:
+    """Whether a name is only a legal form and generic words, or too short.
+
+    "ООО", "ИП", "LTD", "ООО Торговый дом", "ООО Магазин" and "Mini Market" are
+    printed by countless merchants, so such a name must never link two
+    documents or identities. What is left after dropping legal-form words and
+    generic descriptors must slug to at least four characters.
+    """
+    if not name:
+        return True
+    words = [
+        w
+        for w in _WORD_RE.findall(name.lower())
+        if w not in _LEGAL_FORM_WORDS and w not in _GENERIC_DESCRIPTOR_WORDS
+    ]
+    slug = normalize_vendor_slug(" ".join(words))
+    return len(slug) < _MIN_DISTINCTIVE_SLUG_LEN
+
+
+# ---------------------------------------------------------------------------
+# Sole traders (RU/KZ "ИП <Surname> <Given> <Patronymic>")
+# ---------------------------------------------------------------------------
+
+# A sole trader is printed with the full name on one document ("ИП Иванов Пётр
+# Сергеевич") and with initials on another ("ИП Иванов П.С."). Plain slugs of
+# these never match, so they are compared as (surname, initials) instead.
+_SOLE_TRADER_PREFIX_RE = re.compile(
+    r"^\s*(?:и\.?\s?п\.?|индивидуальный\s+предприниматель)\s+", re.IGNORECASE
+)
+_NAME_TOKEN_RE = re.compile(r"[^\W\d_]+\.?", re.UNICODE)
+_MIN_SURNAME_LEN = 3
+
+
+def strip_sole_trader_prefix(name: str) -> str:
+    """Drop a leading Cyrillic "ИП" (sole proprietor) marker from a name."""
+    return _SOLE_TRADER_PREFIX_RE.sub("", name, count=1).strip()
+
+
+def _person_parts(name: str) -> tuple[str, list[str]] | None:
+    """Split "<Surname> <Given> [<Patronymic>]" into (surname, given parts).
+
+    Parts are lowercase; an initial keeps its trailing "." so it can be told
+    apart from a short full name. Also reads initials-first ("П.С. Иванов") and
+    run-together initials ("Иванов П.С."). Returns None when the text is not
+    one surname plus one or two given-name parts.
+    """
+    tokens: list[str] = []
+    for raw in _NAME_TOKEN_RE.findall(name):
+        word = raw.lower()
+        stem = word.rstrip(".")
+        if "." in word or len(stem) == 1:
+            tokens.extend(f"{ch}." for ch in stem)
+        else:
+            tokens.append(stem)
+    initials_first = [t for t in tokens if t.endswith(".")]
+    full = [t for t in tokens if not t.endswith(".")]
+    if len(full) == 0 or len(full) > 3:
+        return None
+    if tokens[: len(initials_first)] == initials_first and initials_first:
+        # initials-first: "п.с. иванов"
+        if len(full) != 1:
+            return None
+        return full[0], initials_first
+    surname = tokens[0]
+    if surname.endswith("."):
+        return None
+    rest = tokens[1:]
+    if not rest or len(rest) > 2:
+        return None
+    return surname, rest
+
+
+def sole_trader_names_match(name_a: str | None, name_b: str | None) -> bool:
+    """Whether two names are one sole trader: same surname, consistent given names.
+
+    Each given-name part is compared by first letter when either side is an
+    initial, and by full spelling when both are written out ("Пётр" is not
+    "Павел"). The shorter list must be a prefix of the longer one. At least one
+    side must carry the "ИП" marker so two private persons are not matched, and
+    a bare surname is never enough.
+    """
+    if not name_a or not name_b:
+        return False
+    if not (
+        _SOLE_TRADER_PREFIX_RE.match(name_a) or _SOLE_TRADER_PREFIX_RE.match(name_b)
+    ):
+        return False
+    pa = _person_parts(strip_sole_trader_prefix(name_a))
+    pb = _person_parts(strip_sole_trader_prefix(name_b))
+    if pa is None or pb is None:
+        return False
+    surname_a = _transliterate_cyrillic(pa[0])
+    surname_b = _transliterate_cyrillic(pb[0])
+    if surname_a != surname_b or len(pa[0]) < _MIN_SURNAME_LEN:
+        return False
+    for ga, gb in zip(pa[1], pb[1]):
+        if ga.endswith(".") or gb.endswith("."):
+            if ga[0] != gb[0]:
+                return False
+        elif ga != gb:
+            return False
+    return True

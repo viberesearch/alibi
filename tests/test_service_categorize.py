@@ -250,6 +250,52 @@ class TestEnrichPending:
         assert row["category_path"] is None
 
     @patch("alibi.extraction.structurer.structure_ocr_text")
+    def test_confirmed_row_with_blank_path_is_left_alone(self, mock_llm, db):
+        """A person's row without a path keeps its stamp, category and
+        confidence; the unconfirmed twin is categorised."""
+        mock_llm.return_value = {
+            "items": [{"idx": 1, "category_path": "food > beverages > juice"}]
+        }
+        _seed_fact_item(db, "mine", "ORANGE JUICE")
+        _seed_fact_item(db, "twin", "ORANGE JUICE")
+        db.get_connection().execute(
+            "UPDATE fact_items SET enrichment_source = 'user_confirmed', "
+            "enrichment_confidence = 1.0, category = 'Beverages' WHERE id = 'mine'"
+        )
+        db.get_connection().commit()
+
+        results = enrich_pending_categories(db, limit=50)
+
+        assert {r.item_id for r in results} == {"twin"}
+        mine = db.fetchone(
+            "SELECT category, category_path, enrichment_source, "
+            "enrichment_confidence FROM fact_items WHERE id = 'mine'"
+        )
+        assert tuple(mine) == ("Beverages", None, "user_confirmed", 1.0)
+        twin = db.fetchone("SELECT category_path FROM fact_items WHERE id = 'twin'")
+        assert twin["category_path"] == "food > beverages > juice"
+
+    @patch("alibi.extraction.structurer.structure_ocr_text")
+    def test_confirmed_row_is_protected_when_called_directly(self, mock_llm, db):
+        """Even a caller that bypasses the selector cannot overwrite the stamp."""
+        mock_llm.return_value = {
+            "items": [{"idx": 1, "category_path": "food > beverages > juice"}]
+        }
+        _seed_fact_item(db, "mine", "ORANGE JUICE")
+        db.get_connection().execute(
+            "UPDATE fact_items SET enrichment_source = 'user_confirmed', "
+            "category = 'Beverages' WHERE id = 'mine'"
+        )
+        db.get_connection().commit()
+
+        enrich_items(db, [{"id": "mine", "name": "ORANGE JUICE"}])
+
+        row = db.fetchone(
+            "SELECT category, enrichment_source FROM fact_items WHERE id = 'mine'"
+        )
+        assert tuple(row) == ("Beverages", "user_confirmed")
+
+    @patch("alibi.extraction.structurer.structure_ocr_text")
     def test_idempotent_rerun_is_noop(self, mock_llm, db):
         mock_llm.return_value = {
             "items": [{"idx": 1, "category_path": "food > dairy > milk"}]

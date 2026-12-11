@@ -68,7 +68,7 @@ warn_return_any = false
 # hook passes --ignore-missing-imports globally; this keeps a bare
 # `mypy alibi/` green too.
 [[tool.mypy.overrides]]
-module = ["pdf2image", "pyzbar.*", "lancedb", "pyarrow", "doctr", "doctr.*"]
+module = ["pdf2image", "pyzbar.*", "lancedb", "pyarrow", "doctr", "doctr.*", "Vision", "Foundation", "objc"]
 ignore_missing_imports = true
 
 [tool.black]
@@ -101,12 +101,29 @@ ocr = [
     "python-doctr>=1.0.1",
     "torch>=2.0.0",
     "torchvision>=0.15.0",
+    # cv2 for doctr; see [tool.uv] override-dependencies below.
+    "opencv-contrib-python-headless>=4.10,<5",
 ]
-all = ["alibi[telegram,gemini,vector,barcode,pdf,ocr]"]
+all = ["alibi[telegram,gemini,vector,barcode,pdf,ocr,qr,macos]"]
+qr = [
+    # contrib build: provides cv2.wechat_qrcode_WeChatQRCode
+    "opencv-contrib-python-headless>=4.10,<5",
+    "zxing-cpp>=2.2",
+]
+macos = [
+    "pyobjc-framework-vision>=13.0 ; sys_platform == 'darwin'",
+]
 
 # NOTE: surya-ocr integration at alibi/extraction/surya_ocr.py is blocked
 # by pillow conflict (surya requires <11.0.0, alibi uses >=12.0.0).
 # python-doctr is the active OCR backend (no pillow conflict).
+
+[tool.uv]
+# python-doctr depends on opencv-python, whose cv2 module overwrites the
+# contrib build's when both are installed, silently removing the WeChat QR
+# detector used for fiscal receipt QR codes. Drop opencv-python; the contrib
+# headless build (same 4.x line) provides everything doctr imports from cv2.
+override-dependencies = ["opencv-python; sys_platform == 'never'"]
 
 [dependency-groups]
 dev = [

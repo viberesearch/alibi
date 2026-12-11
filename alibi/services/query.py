@@ -191,7 +191,7 @@ def search_facts(
             WHERE LOWER(vendor) LIKE ?
             UNION
             SELECT DISTINCT fi.fact_id AS id
-            FROM fact_items fi
+            FROM reliable_fact_items fi
             WHERE LOWER(fi.name) LIKE ?
         ) matched
         """,
@@ -207,7 +207,7 @@ def search_facts(
             WHERE LOWER(vendor) LIKE ?
             UNION
             SELECT DISTINCT fi.fact_id AS id
-            FROM fact_items fi
+            FROM reliable_fact_items fi
             WHERE LOWER(fi.name) LIKE ?
         )
         ORDER BY f.event_date DESC
@@ -469,8 +469,14 @@ def list_fact_items(
         conditions.append("fi.brand LIKE ?")
         params.append(f"%{filters['brand']}%")
     if filters.get("fact_id"):
+        # One fact's own item list: shown even when its item names are marked
+        # unreliable, so the owner can see and repair them.
         conditions.append("fi.fact_id = ?")
         params.append(filters["fact_id"])
+    else:
+        conditions.append(
+            "fi.fact_id NOT IN (SELECT id FROM facts WHERE items_unreliable = 1)"
+        )
     if filters.get("date_from"):
         conditions.append("fi.fact_id IN (SELECT id FROM facts WHERE event_date >= ?)")
         params.append(str(filters["date_from"]))
@@ -622,7 +628,7 @@ def list_fact_items_with_fact(
         f"""SELECT fi.id, fi.name, fi.quantity, fi.unit_price, fi.total_price,
                    fi.category, fi.category_path, fi.brand, f.vendor, f.vendor_key,
                    f.event_date, f.event_time, f.currency, f.country
-            FROM fact_items fi
+            FROM reliable_fact_items fi
             JOIN facts f ON fi.fact_id = f.id
             WHERE {where}
             ORDER BY f.event_date DESC, f.event_time DESC""",  # noqa: S608
@@ -662,7 +668,7 @@ def category_summary(
     rows = db.fetchall(
         f"""SELECT fi.category, COUNT(*) as item_count,
                    SUM(CAST(fi.total_price AS REAL)) as total_spent
-            FROM fact_items fi
+            FROM reliable_fact_items fi
             WHERE {where}
             GROUP BY fi.category
             ORDER BY total_spent DESC""",  # noqa: S608

@@ -20,6 +20,15 @@ _CURRENCY_SYMBOLS: dict[str, str] = {
     "руб": "RUB",  # Russian "rubles" word/abbreviation on receipt OCR
     "руб.": "RUB",
     "РУБ": "RUB",
+    "₾": "GEL",  # Georgian lari
+    "ლარი": "GEL",
+    "₸": "KZT",  # Kazakhstani tenge
+    "тенге": "KZT",
+    "ТЕНГЕ": "KZT",
+    "теңге": "KZT",
+    "тг": "KZT",
+    "тг.": "KZT",
+    "ТГ": "KZT",
     "₪": "ILS",
     "₹": "INR",
     "¢": "USD",  # cents
@@ -49,6 +58,8 @@ _VALID_CURRENCY_CODES = {
     "PLN",
     "CZK",
     "RUB",
+    "KZT",
+    "GEL",
     "ILS",
     "INR",
     "CNY",

@@ -73,6 +73,7 @@ def get_vendor_unreliable_fields(
         ") "
         "WHERE ce.entity_type IN ('fact', 'fact_item') "
         "AND f.vendor_key = ? "
+        "AND ce.field != 'deleted' "  # an item removal is no extraction fix
         "AND ce.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days') "
         "GROUP BY ce.field "
         "HAVING COUNT(*) >= ? "

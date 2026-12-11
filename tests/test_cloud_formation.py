@@ -1265,3 +1265,257 @@ class TestIntermediaryBundleSummary:
             ]
             s = extract_bundle_summary("b", BundleType.BASKET, atoms)
             assert s.vendor_key is None, sentinel
+
+
+# ---------------------------------------------------------------------------
+# Sole traders and legal names across documents of one purchase
+# ---------------------------------------------------------------------------
+
+
+def _vendor_summary(
+    bid: str,
+    name: str,
+    legal: str | None = None,
+    key: str | None = None,
+    identity_id: str | None = None,
+    btype: BundleType = BundleType.BASKET,
+) -> BundleSummary:
+    atoms = [
+        {
+            "atom_type": "vendor",
+            "data": {"name": name, "legal_name": legal, "tax_id": key},
+        }
+    ]
+    s = extract_bundle_summary(bid, btype, atoms)
+    s.identity_id = identity_id
+    return s
+
+
+class TestSoleTraderVendorScore:
+    def test_initials_vs_full_name(self) -> None:
+        bill = _vendor_summary("a", "Кафе Тест", legal="ИП Иванов П.С.")
+        slip = _vendor_summary(
+            "b",
+            "ИП Иванов Пётр Сергеевич",
+            legal="ИП Иванов Пётр Сергеевич",
+            btype=BundleType.PAYMENT_RECORD,
+        )
+        assert _vendor_score(bill, slip) == Decimal("0.8")
+
+    def test_other_given_name_is_a_different_vendor(self) -> None:
+        bill = _vendor_summary("a", "Кафе Тест", legal="ИП Иванов А.С.")
+        slip = _vendor_summary("b", "ИП Иванов Пётр Сергеевич")
+        assert _vendor_score(bill, slip) == Decimal("0")
+
+    def test_other_surname_is_a_different_vendor(self) -> None:
+        bill = _vendor_summary("a", "ИП Петров П.С.")
+        slip = _vendor_summary("b", "ИП Иванов Пётр Сергеевич")
+        assert _vendor_score(bill, slip) == Decimal("0")
+
+    def test_bill_and_slip_cluster(self) -> None:
+        bill = _vendor_summary("a", "Кафе Тест", legal="ИП Иванов П.С.")
+        bill.amount, bill.currency = Decimal("2222.00"), "RUB"
+        bill.event_date = date(2026, 2, 3)
+        slip = _vendor_summary(
+            "b", "ИП Иванов Пётр Сергеевич", btype=BundleType.PAYMENT_RECORD
+        )
+        slip.amount, slip.currency = Decimal("2222.00"), "RUB"
+        slip.event_date = date(2026, 2, 3)
+        slip.cloud_id = "c1"
+        result = find_cloud_for_bundle(bill, [slip])
+        assert result.cloud_id == "c1"
+
+
+class TestAmbiguousSoleTraderInitials:
+    """Initials that fit two traders with the same amount and date link neither."""
+
+    def _doc(
+        self, bid: str, name: str, btype: BundleType, cloud: str | None = None
+    ) -> BundleSummary:
+        s = _vendor_summary(bid, name, btype=btype)
+        s.amount, s.currency = Decimal("2222.00"), "RUB"
+        s.event_date = date(2026, 2, 3)
+        s.cloud_id = cloud
+        return s
+
+    def test_bill_with_initials_and_two_traders_slips(self) -> None:
+        bill = self._doc("a", "ИП Иванов И.И.", BundleType.BASKET)
+        ivan = self._doc(
+            "b", "ИП Иванов Иван Иванович", BundleType.PAYMENT_RECORD, "c1"
+        )
+        igor = self._doc("c", "ИП Иванов Игорь Ильич", BundleType.PAYMENT_RECORD, "c2")
+        assert find_cloud_for_bundle(bill, [ivan, igor]).is_new_cloud
+
+    def test_other_traders_slip_does_not_join_initials_bill(self) -> None:
+        bill = self._doc("a", "ИП Иванов И.И.", BundleType.BASKET, "c1")
+        ivan = self._doc(
+            "b", "ИП Иванов Иван Иванович", BundleType.PAYMENT_RECORD, "c1"
+        )
+        igor = self._doc("c", "ИП Иванов Игорь Ильич", BundleType.PAYMENT_RECORD)
+        assert find_cloud_for_bundle(igor, [bill, ivan]).is_new_cloud
+
+
+class TestGenericLegalNameScore:
+    def test_shared_generic_legal_name_is_not_a_vendor_match(self) -> None:
+        a = _vendor_summary(
+            "a", "Альфа Кофе", legal="ООО Торговый дом", key="111111111111"
+        )
+        b = _vendor_summary(
+            "b",
+            "Бета Бургер",
+            legal="ООО Торговый дом",
+            btype=BundleType.PAYMENT_RECORD,
+        )
+        assert _vendor_score(a, b) == Decimal("0")
+
+
+class TestChecksumValidKeys:
+    def test_two_valid_similar_tax_ids_are_different_vendors(self) -> None:
+        a = _vendor_summary("a", "ООО Ромашка", key="0099123457")
+        b = _vendor_summary("b", "ООО Ромашка", key="0099123425")
+        assert _vendor_score(a, b) == Decimal("0")
+
+    def test_misread_tax_id_still_fuzzy_matches(self) -> None:
+        a = _vendor_summary("a", "ООО Ромашка", key="0099123457")
+        b = _vendor_summary("b", "ООО Ромашка", key="0099123454")
+        assert _vendor_score(a, b) == Decimal("0.9")
+
+
+class TestDifferentIdentitiesVeto:
+    """Two identity_ids are two merchants (a manual split, or franchisees):
+    no name or registration evidence overrides the registry."""
+
+    def test_shared_legal_name_is_vetoed(self) -> None:
+        goods = _vendor_summary(
+            "a", "Вареничная Альфа", legal="ИП Тестовые Пельмени", identity_id="i1"
+        )
+        fiscal = _vendor_summary(
+            "b",
+            "Тестовые Пельмени",
+            legal="ИП Тестовые Пельмени",
+            key="123456789012",
+            identity_id="i2",
+        )
+        assert _vendor_score(goods, fiscal) == Decimal("0")
+
+    def test_shared_tax_id_is_vetoed(self) -> None:
+        a = _vendor_summary("a", "Brand One", key="123456789012", identity_id="i1")
+        b = _vendor_summary("b", "Other Name", key="123456789012", identity_id="i2")
+        assert _vendor_score(a, b) == Decimal("0")
+
+    def test_franchisee_with_same_trade_name_is_vetoed(self) -> None:
+        a = _vendor_summary("a", "Кофейня Тест", key="000000000033", identity_id="i1")
+        b = _vendor_summary("b", "Кофейня Тест", identity_id="i2")
+        assert _vendor_score(a, b) == Decimal("0")
+
+    def test_same_trade_name_without_identities_still_matches(self) -> None:
+        a = _vendor_summary("a", "Кофейня Тест", key="000000000033")
+        b = _vendor_summary("b", "Кофейня Тест", identity_id="i2")
+        assert _vendor_score(a, b) == Decimal("1")
+
+    def test_different_identities_different_merchants_stay_vetoed(self) -> None:
+        a = _vendor_summary("a", "Alpha Market", legal="ООО Альфа", identity_id="i1")
+        b = _vendor_summary("b", "Beta Market", legal="ООО Бета", identity_id="i2")
+        assert _vendor_score(a, b) == Decimal("0")
+
+    def test_different_identities_with_only_name_containment_stay_vetoed(self) -> None:
+        a = _vendor_summary("a", "Alpha Mega", identity_id="i1")
+        b = _vendor_summary("b", "Alpha Mega Plus", identity_id="i2")
+        assert _vendor_score(a, b) == Decimal("0")
+
+    def test_same_legal_name_but_different_tax_ids_stay_split(self) -> None:
+        a = _vendor_summary(
+            "a", "Brand One", legal="ИП Тестовые", key="111111111111", identity_id="i1"
+        )
+        b = _vendor_summary(
+            "b", "Brand Two", legal="ИП Тестовые", key="999999999999", identity_id="i2"
+        )
+        assert _vendor_score(a, b) == Decimal("0")
+
+
+class TestCollapseWithLegalNames:
+    def _bundle(self, bid: str, name: str, legal: str) -> dict[str, Any]:
+        return {
+            "bundle_id": bid,
+            "bundle_type": "basket",
+            "atoms": [
+                {"atom_type": "vendor", "data": {"name": name, "legal_name": legal}},
+                {
+                    "atom_type": "amount",
+                    "data": {
+                        "value": "1234.00",
+                        "currency": "KZT",
+                        "semantic_type": "total",
+                    },
+                },
+                {"atom_type": "datetime", "data": {"value": "2026-01-15 10:05"}},
+            ],
+        }
+
+    def test_two_baskets_with_shared_legal_name_collapse(self) -> None:
+        cloud = Cloud(id="c1", status=CloudStatus.FORMING)
+        result = try_collapse(
+            cloud,
+            [
+                self._bundle("b1", "Вареничная Альфа", "ИП Тестовые Пельмени"),
+                self._bundle("b2", "Тестовые Пельмени", "ИП Тестовые Пельмени"),
+            ],
+        )
+        assert result.collapsed
+
+    @pytest.mark.parametrize("legal", ["JCC PAYMENT SYSTEMS LTD", "ИП", "ТОО", "ООО"])
+    def test_intermediary_or_generic_legal_name_does_not_corroborate(
+        self, legal: str
+    ) -> None:
+        cloud = Cloud(id="c1", status=CloudStatus.FORMING)
+        result = try_collapse(
+            cloud,
+            [
+                self._bundle("b1", "Кофейня Альфа", legal),
+                self._bundle("b2", "Кофейня Бета", legal),
+            ],
+        )
+        assert not result.collapsed
+
+    def test_two_baskets_of_unrelated_vendors_do_not_collapse(self) -> None:
+        cloud = Cloud(id="c1", status=CloudStatus.FORMING)
+        result = try_collapse(
+            cloud,
+            [
+                self._bundle("b1", "Вареничная Альфа", "ИП Тестовые Пельмени"),
+                self._bundle("b2", "Кофейня Бета", "ИП Сидоров С.С."),
+            ],
+        )
+        assert not result.collapsed
+
+
+class TestFollowups20261210:
+    """Slip/receipt pairing fixes from the 2026-12-10 batch."""
+
+    def test_same_registry_identity_pairs_label_slip(self) -> None:
+        slip = _vendor_summary("s", "Multicook", btype=BundleType.PAYMENT_RECORD)
+        receipt = _vendor_summary("r", "M.Y.R CYPRUS SOLUTIONS LTD", key="60006257B")
+        assert _vendor_score(slip, receipt) == Decimal("0")
+        slip.registry_identity_id = receipt.registry_identity_id = "myr"
+        assert _vendor_score(slip, receipt) == Decimal("1")
+
+    def test_different_registry_identities_veto_nothing(self) -> None:
+        a = _vendor_summary("a", "S & A Hospitality Ltd", key="CY10431313S")
+        b = _vendor_summary("b", "S & A Hospitality Ltd", key="CY10431313S")
+        a.registry_identity_id, b.registry_identity_id = "one", "two"
+        assert _vendor_score(a, b) == Decimal("1")
+
+    def test_slip_next_morning_does_not_pay_yesterdays_receipt(self) -> None:
+        receipt = _basket("r", "08:38:14", d="2026-11-14")
+        slip = _basket("s", "08:31:55", d="2026-11-15", btype=BundleType.PAYMENT_RECORD)
+        assert _time_conflict(slip, receipt)
+
+    def test_purchase_across_midnight_still_pairs(self) -> None:
+        receipt = _basket("r", "23:55", d="2026-11-14")
+        slip = _basket("s", "00:05", d="2026-11-15", btype=BundleType.PAYMENT_RECORD)
+        assert not _time_conflict(slip, receipt)
+
+    def test_invoice_paid_next_day_is_not_a_time_conflict(self) -> None:
+        invoice = _basket("i", "08:38", d="2026-11-14", btype=BundleType.INVOICE)
+        slip = _basket("s", "08:31", d="2026-11-15", btype=BundleType.PAYMENT_RECORD)
+        assert not _time_conflict(slip, invoice)

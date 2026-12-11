@@ -264,11 +264,12 @@ def enrich_pending_by_llm(
     """
     rows = db.fetchall(
         "SELECT fi.id, fi.name, f.vendor, f.vendor_key "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE (fi.brand IS NULL OR fi.brand = '') "
         "AND (fi.category IS NULL OR fi.category = '') "
         "AND fi.name IS NOT NULL AND fi.name != '' "
+        "AND COALESCE(fi.enrichment_source, '') != 'user_confirmed' "
         "LIMIT ?",
         (limit,),
     )

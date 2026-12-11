@@ -209,13 +209,15 @@ def process(path: str | None, dry_run: bool) -> None:
 
     # Process single files with folder contexts
     for f, ctx in zip(single_files, file_contexts):
-        result = process_file(db_manager, f, folder_context=ctx)
+        result = process_file(db_manager, f, folder_context=ctx, trip_context=False)
         results.append(result)
 
     # Process document groups
     for folder, files in document_groups:
         group_ctx = FolderContext(source="cli", user_id=default_user)
-        result = process_document_group(db_manager, files, folder_context=group_ctx)
+        result = process_document_group(
+            db_manager, files, folder_context=group_ctx, trip_context=False
+        )
         results.append(result)
 
     # Show results
@@ -245,6 +247,34 @@ def process(path: str | None, dry_run: bool) -> None:
     console.print(f"  Processed: {success_count}")
     console.print(f"  Duplicates: {duplicate_count}")
     console.print(f"  Errors: {error_count}")
+
+    # The first documents of a trip are stored before their neighbours, so
+    # re-apply trip context once the whole run is in (process_file was told
+    # not to run it per document).
+    if success_count:
+        from alibi.services.maintenance import reapply_trip_context
+
+        try:
+            trip = reapply_trip_context(db_manager)
+        except Exception as e:  # advisory pass: never fail a finished batch
+            console.print(f"[yellow]Trip context pass failed: {e}[/yellow]")
+        else:
+            if trip.updated:
+                console.print(
+                    f"  Trip context: {trip.updated} document(s) changed country "
+                    "or currency from neighbouring days"
+                )
+            if trip.skipped:
+                console.print(
+                    f"  [yellow]Trip context: {len(trip.skipped)} document(s) "
+                    "skipped; list them with `lt maintain trip-context -n`"
+                    "[/yellow]"
+                )
+
+    # Scripts and schedulers read the exit status: a batch with failed
+    # documents is not a success, even when the other documents were stored.
+    if error_count:
+        raise SystemExit(1)
 
 
 @click.command("gemini-batch")
@@ -344,6 +374,12 @@ def gemini_batch(limit: int, threshold: float, dry_run: bool) -> None:
             console.print(f"  [red]Failed:[/red] {yaml_path.name}")
             continue
 
+        # The model's hour can miss a printed AM/PM marker: check it against
+        # the stored OCR text before merging.
+        from alibi.extraction.text_parser import finalize_time
+
+        finalize_time(result, original_data.get("raw_text"))
+
         # Merge Gemini result into existing YAML (preserve _meta, raw_text)
         merged = dict(original_data)
         for key, value in result.items():
@@ -400,6 +436,12 @@ def gemini_vision(path: str, doc_type: str) -> None:
     except GeminiExtractionError as e:
         console.print(f"[red]Gemini vision failed:[/red] {e}")
         return
+
+    # Same time rules as the pipeline (printed AM/PM, valid hour); the model's
+    # own transcription is the only text to check against.
+    from alibi.extraction.text_parser import finalize_time
+
+    finalize_time(result, result.get("raw_text"))
 
     import json
 

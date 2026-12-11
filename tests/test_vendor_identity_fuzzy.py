@@ -131,9 +131,8 @@ class TestNoFalseMerges:
         found = matching.find_vendor_identity(
             db, vendor_name="Central Market", registration="99999999Z"
         )
-        # Same exact name -> the exact name pass unifies them regardless; this
-        # documents that exact-name behavior is unchanged (not a fuzzy concern).
-        assert found is not None
+        # The exact-name pass also skips an identity whose VATs all differ.
+        assert found is None
 
 
 class TestEndToEndEnsureAndFormation:
@@ -203,4 +202,364 @@ class TestExactPathsUnchanged:
         assert (
             matching.find_vendor_identity(db, vendor_name="Totally Unrelated Emporium")
             is None
+        )
+
+
+class TestLegalNameAndSoleTrader:
+    """One merchant printed under a brand on one document and a legal entity or
+    a person on another resolves to one identity, unless tax ids differ."""
+
+    def test_goods_receipt_without_tax_id_gets_name_only_identity(self, db):
+        """Names are evidence for clustering; the tax id is identity."""
+        from alibi.identities.matching import ensure_vendor_identity
+
+        goods = ensure_vendor_identity(
+            db, vendor_name="Вареничная Альфа", legal_name="ИП Тестовые Пельмени"
+        )
+        fiscal = ensure_vendor_identity(
+            db,
+            vendor_name="Тестовые Пельмени",
+            legal_name="ИП Тестовые Пельмени",
+            tax_id="123456789012",
+        )
+        assert goods is not None and fiscal is not None
+        assert goods != fiscal
+        assert _values(db, goods, "tax_id") == []
+        assert _values(db, fiscal, "legal_name") == ["ИП Тестовые Пельмени"]
+
+    def test_goods_receipt_does_not_join_fiscal_identity(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        fiscal = ensure_vendor_identity(
+            db,
+            vendor_name="Тестовые Пельмени",
+            legal_name="ИП Тестовые Пельмени",
+            tax_id="123456789012",
+        )
+        goods = ensure_vendor_identity(
+            db, vendor_name="Вареничная Альфа", legal_name="ИП Тестовые Пельмени"
+        )
+        assert not _linked(goods, fiscal)
+        assert _values(db, fiscal, "name") == ["Тестовые Пельмени"]
+
+    def test_sole_trader_initials_without_tax_id_do_not_link(self, db):
+        """Initials vs full name is a formation signal, not an identity link."""
+        from alibi.identities.matching import ensure_vendor_identity
+
+        bill = ensure_vendor_identity(
+            db, vendor_name="Кафе Тест", legal_name="ИП Иванов П.С."
+        )
+        slip = ensure_vendor_identity(
+            db,
+            vendor_name="ИП Иванов Пётр Сергеевич",
+            legal_name="ИП Иванов Пётр Сергеевич",
+        )
+        assert not _linked(bill, slip)
+
+    def test_sole_trader_initials_with_same_tax_id_link(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        bill = ensure_vendor_identity(
+            db, vendor_name="ИП Иванов П.С.", tax_id="KZ000000000017"
+        )
+        slip = ensure_vendor_identity(
+            db, vendor_name="ИП Иванов Пётр Сергеевич", tax_id="000000000017"
+        )
+        assert bill == slip
+
+    def test_other_sole_trader_with_same_surname_stays_separate(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        a = ensure_vendor_identity(db, vendor_name="ИП Иванов Пётр Сергеевич")
+        b = ensure_vendor_identity(db, vendor_name="ИП Иванов Алексей Сергеевич")
+        c = ensure_vendor_identity(db, vendor_name="ИП Иванов А.С.")
+        assert not (_linked(a, b) or _linked(b, c) or _linked(a, c))
+
+    def test_same_legal_name_with_different_tax_ids_stays_separate(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        a = ensure_vendor_identity(
+            db, vendor_name="Brand One", legal_name="ООО Ромашка", tax_id="111111111111"
+        )
+        b = ensure_vendor_identity(
+            db, vendor_name="Brand Two", legal_name="ООО Ромашка", tax_id="999999999999"
+        )
+        assert a != b
+
+    def test_payment_intermediary_legal_name_does_not_link_merchants(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        a = ensure_vendor_identity(
+            db, vendor_name="Shop Alpha", legal_name="JCC PAYMENT SYSTEMS LTD"
+        )
+        b = ensure_vendor_identity(
+            db, vendor_name="Shop Beta", legal_name="JCC PAYMENT SYSTEMS LTD"
+        )
+        assert not _linked(a, b)
+
+
+class TestLegalNameNeedsCorroboration:
+    """A legal name links a document to an identity only with a second signal,
+    never through a plain name member, and never when it is only a legal form."""
+
+    @pytest.mark.parametrize("header", ['ООО "Василёк"', "ООО Василёк"])
+    def test_receipt_headed_by_legal_name_with_other_tax_id_stays_separate(
+        self, db, header
+    ):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        bakery = ensure_vendor_identity(
+            db,
+            vendor_name="Пекарня Один",
+            legal_name='ООО "Василёк"',
+            tax_id="000000000011",
+        )
+        other = ensure_vendor_identity(db, vendor_name=header, tax_id="000000000022")
+        assert other != bakery
+        assert [
+            m["value"] for m in store.get_members_by_type(db, bakery, "tax_id")
+        ] == ["000000000011"]
+
+    def test_shared_legal_name_without_tax_id_does_not_link(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        one = ensure_vendor_identity(
+            db,
+            vendor_name="Пекарня Один",
+            legal_name='ООО "Василёк"',
+            tax_id="000000000011",
+        )
+        two = ensure_vendor_identity(
+            db, vendor_name="Пекарня Два", legal_name='ООО "Василёк"'
+        )
+        assert one != two
+
+    @pytest.mark.parametrize("legal", ["ООО", "ИП", "ТОО", "LTD"])
+    def test_generic_legal_name_never_links(self, db, legal):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        a = ensure_vendor_identity(db, vendor_name="Shop Alpha", legal_name=legal)
+        b = ensure_vendor_identity(db, vendor_name="Shop Beta", legal_name=legal)
+        assert not _linked(a, b)
+
+    def test_initials_identity_does_not_absorb_other_people(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        ids = [
+            ensure_vendor_identity(
+                db, vendor_name="Кафе Гамма", legal_name="ИП Сидоров И.И."
+            ),
+            ensure_vendor_identity(db, vendor_name="ИП Сидоров Илья Ильич"),
+            ensure_vendor_identity(db, vendor_name="ИП Сидоров Иван Игоревич"),
+            ensure_vendor_identity(db, vendor_name="ИП Сидоров Игорь"),
+        ]
+        assert not any(_linked(x, y) for i, x in enumerate(ids) for y in ids[i + 1 :])
+
+
+def _linked(a: str | None, b: str | None) -> bool:
+    """Whether two documents were resolved to one identity."""
+    return a is not None and a == b
+
+
+def _values(db, identity_id: str, member_type: str) -> list[str]:
+    return sorted(
+        m["value"] for m in store.get_members_by_type(db, identity_id, member_type)
+    )
+
+
+class TestNoLaunderingThroughLegalNames:
+    """A document linked through a legal name must not hand its own names to the
+    identity, and a name never links across differing tax ids."""
+
+    def test_legal_name_link_adds_no_names_and_no_foreign_tax_ids(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        bakery = ensure_vendor_identity(
+            db,
+            vendor_name="Пекарня Один",
+            legal_name='ООО "Василёк"',
+            tax_id="111111111111",
+        )
+        ensure_vendor_identity(db, vendor_name="ВАСИЛЁК")
+        other = ensure_vendor_identity(db, vendor_name="Василёк", tax_id="222222222222")
+        other2 = ensure_vendor_identity(
+            db, vendor_name="ООО Василёк", tax_id="333333333333"
+        )
+        assert bakery not in (other, other2)
+        assert _values(db, bakery, "name") == ["Пекарня Один"]
+        assert _values(db, bakery, "tax_id") == ["111111111111"]
+
+    @pytest.mark.parametrize("header", ["Кофейня Тест", "КОФЕЙНЯ ТЕСТ"])
+    def test_same_trade_name_with_other_tax_id_stays_separate(self, db, header):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        first = ensure_vendor_identity(
+            db, vendor_name="Кофейня Тест", tax_id="111111111111"
+        )
+        second = ensure_vendor_identity(db, vendor_name=header, tax_id="987654321000")
+        assert first != second
+        assert _values(db, first, "tax_id") == ["111111111111"]
+
+    def test_trade_name_vs_legal_name_without_any_tax_id_does_not_link(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        bakery = ensure_vendor_identity(
+            db, vendor_name="Пекарня Один", legal_name='ООО "Василёк"'
+        )
+        slip = ensure_vendor_identity(db, vendor_name="Василёк")
+        assert not _linked(slip, bakery)
+
+    def test_legal_name_document_with_tax_id_skips_trade_only_identity(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        shop = ensure_vendor_identity(db, vendor_name="Ромашка", source="user")
+        cafe = ensure_vendor_identity(
+            db,
+            vendor_name="Кафе Бета",
+            legal_name="ООО Ромашка",
+            tax_id="444444444444",
+        )
+        assert cafe != shop
+        assert _values(db, shop, "name") == ["Ромашка"]
+
+
+class TestDocumentMustCarryTheLink:
+    def test_trade_name_without_tax_id_skips_identity_legal_name(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        bakery = ensure_vendor_identity(
+            db,
+            vendor_name="Пекарня Один",
+            legal_name="ООО Ромашка",
+            tax_id="111111111111",
+        )
+        assert bakery is not None
+        assert matching.find_vendor_identity(db, vendor_name="Ромашка") is None
+        shop = ensure_vendor_identity(db, vendor_name="Ромашка")
+        assert shop is not None and shop != bakery
+
+    def test_name_only_vendor_key_is_not_a_registration(self, db):
+        seeded = store.create_identity(db, "vendor", "Кофейня Тест")
+        store.add_member(db, seeded, "name", "Кофейня Тест")
+        store.add_member(db, seeded, "vendor_key", "noid_0123456789")
+        found = matching.find_vendor_identity(
+            db, vendor_name="Кофейня Тест", registration="111111111111"
+        )
+        assert found is not None and found["id"] == seeded
+
+    def test_unregistered_document_never_joins_registered_identity(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        first = ensure_vendor_identity(
+            db, vendor_name="Кофейня Тест", tax_id="111111111111"
+        )
+        unregistered = ensure_vendor_identity(db, vendor_name="Кофейня Тест")
+        assert first is not None and unregistered is not None
+        assert unregistered != first
+        assert _values(db, first, "tax_id") == ["111111111111"]
+
+    def test_same_tax_id_links_whatever_the_names(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        first = ensure_vendor_identity(
+            db, vendor_name="Кофейня Тест", tax_id="111111111111"
+        )
+        second = ensure_vendor_identity(
+            db, vendor_name="ООО Другое Имя", tax_id="111111111111"
+        )
+        assert first == second
+
+
+class TestNameOnlyIdentities:
+    """Documents without a tax id share name-only identities, kept apart from
+    registered ones in both directions."""
+
+    def test_same_unregistered_cafe_twice_shares_one_identity(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        first = ensure_vendor_identity(db, vendor_name="Кофейня Тест")
+        second = ensure_vendor_identity(db, vendor_name="КОФЕЙНЯ ТЕСТ")
+        assert first is not None and first == second
+
+    def test_unregistered_and_registered_same_name_are_two_identities(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        name_only = ensure_vendor_identity(db, vendor_name="Ромашка")
+        registered = ensure_vendor_identity(
+            db, vendor_name="Ромашка", tax_id="111111111111"
+        )
+        assert name_only is not None and registered is not None
+        assert name_only != registered
+
+    def test_name_only_identity_is_not_upgraded_with_a_tax_id(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        name_only = ensure_vendor_identity(db, vendor_name="Ромашка")
+        ensure_vendor_identity(db, vendor_name="Ромашка", tax_id="111111111111")
+        ensure_vendor_identity(db, vendor_name="Ромашка")
+        for member_type in ("tax_id", "vat_number", "vendor_key"):
+            assert _values(db, name_only, member_type) == []
+
+    @pytest.mark.parametrize("name", ["ООО Торговый дом", "Магазин", "ИП"])
+    def test_generic_name_gets_no_identity(self, db, name):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        assert ensure_vendor_identity(db, vendor_name=name) is None
+
+
+class TestChecksumGuardsFuzzyVat:
+    """Two checksum-valid ids that differ are two vendors; fuzzy VAT matching
+    is only for an OCR misread (an id that fails its checksum)."""
+
+    def test_two_valid_tax_ids_never_fuzzy_match(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        a = ensure_vendor_identity(db, vendor_name="ООО Ромашка", tax_id="0099123457")
+        b = ensure_vendor_identity(db, vendor_name="ООО Ромашка", tax_id="0099123425")
+        assert a != b
+        assert _values(db, a, "tax_id") == ["0099123457"]
+
+    def test_misread_tax_id_joins_but_is_not_stored(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        a = ensure_vendor_identity(db, vendor_name="Кафе Лаванда", tax_id="0099123457")
+        b = ensure_vendor_identity(db, vendor_name="Кафе Лаванда", tax_id="0099123454")
+        assert a == b
+        assert _values(db, a, "tax_id") == ["0099123457"]
+
+    def test_misread_ids_do_not_drift(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        ids = [
+            ensure_vendor_identity(db, vendor_name="Кафе Лаванда", tax_id=t)
+            for t in ("0099123457", "0779123457", "0779813487")
+        ]
+        assert ids[0] == ids[1]
+        assert ids[2] != ids[0]
+
+    def test_misread_of_registered_id_skips_name_only_namesake(self, db):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        registered = ensure_vendor_identity(
+            db, vendor_name="Кафе Лаванда", tax_id="0099123457"
+        )
+        name_only = ensure_vendor_identity(db, vendor_name="Кафе Лаванда")
+        misread = ensure_vendor_identity(
+            db, vendor_name="Кафе Лаванда", tax_id="0099123454"
+        )
+        assert name_only != registered
+        assert misread == registered
+
+    def test_registered_ensure_skips_legal_name_scan(self, db, monkeypatch):
+        from alibi.identities.matching import ensure_vendor_identity
+
+        def _fail(*args, **kwargs):
+            raise AssertionError("legal-name scan on a registered ensure")
+
+        monkeypatch.setattr(matching, "_find_by_legal_name", _fail)
+        assert ensure_vendor_identity(
+            db,
+            vendor_name="Кафе Лаванда",
+            legal_name="ООО Лаванда",
+            tax_id="0099123457",
         )

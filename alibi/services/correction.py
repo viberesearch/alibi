@@ -7,7 +7,10 @@ identity system).
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 from alibi.clouds.correction import CorrectionResult
@@ -67,6 +70,35 @@ _FIELD_TO_COLUMN: dict[str, str] = {
     "vendor_key": "vendor_key",
     "country": "country",
 }
+
+
+# Fact fields whose corrected value is written into the document's YAML.
+_PERSISTED_FACT_FIELDS = frozenset({"vendor", "date", "time", "country"})
+
+
+def persist_fact_value(
+    db: DatabaseManager, fact_id: str, field_name: str, value: object
+) -> bool:
+    """Write a corrected fact value into its YAML; a failure leaves the DB change.
+
+    Returns True when a document took the value. Reasons for a refusal are
+    logged (``confirmed_fields.persist_fact_fix`` names them).
+    """
+    from alibi.services.confirmed_fields import persist_fact_fix
+
+    try:
+        report = persist_fact_fix(db, fact_id, field_name, str(value))
+    except Exception:
+        logger.exception("Fact %s %s not written to the YAML", fact_id[:8], field_name)
+        return False
+    for _key, reason in report.skipped:
+        logger.warning(
+            "Fact %s: corrected %s not written to the YAML: %s",
+            fact_id[:8],
+            field_name,
+            reason,
+        )
+    return bool(report.written)
 
 
 def move_bundle(
@@ -237,6 +269,15 @@ def update_fact(
                 new_value=value,
             )
 
+    # A fixed vendor, date, time or country must also reach the YAML, or a
+    # re-collapse or re-ingest brings the old value back.
+    for field_name, value in fields.items():
+        column = _FIELD_TO_COLUMN[field_name]
+        if field_name in _PERSISTED_FACT_FIELDS and str(existing.get(column)) != str(
+            value
+        ):
+            persist_fact_value(db, fact_id, field_name, value)
+
     # Correction-driven template refinement (best-effort)
     if "date" in fields:
         try:
@@ -310,6 +351,9 @@ def correct_vendor(
             old_value=old_vendor,
             new_value=normalized_name,
         )
+
+    if old_vendor != normalized_name:
+        persist_fact_value(db, fact_id, "vendor", normalized_name)
 
     # Teach the identity system about the new vendor name
     vendor_key = existing.get("vendor_key")
@@ -404,10 +448,29 @@ _ITEM_FIELD_TO_COLUMN: dict[str, str] = {
 }
 
 
+# The stamp a person's confirmation leaves. Machine passes never replace it.
+_HUMAN_STAMP = "user_confirmed"
+# Stamps a sibling's guess must not overwrite: a person's, and the sources
+# that read a barcode, a registry or a rule rather than a name.
+_SIBLING_PROTECTED_SOURCES = frozenset(
+    {
+        _HUMAN_STAMP,
+        "jev_refine",
+        "openfoodfacts",
+        "gs1",
+        "upcitemdb",
+        "barcode_cross_vendor",
+        "keyword_category",
+    }
+)
+
+
 def update_fact_item(
     db: DatabaseManager,
     fact_item_id: str,
     fields: dict[str, object],
+    *,
+    propagate: bool | None = None,
 ) -> bool:
     """Update specific fields on a fact item.
 
@@ -416,8 +479,20 @@ def update_fact_item(
 
     When barcode is updated, also updates item identity.
 
+    A row stamped ``user_confirmed`` refuses any update that carries another
+    ``enrichment_source``: that is a machine pass (resolver, categorize, LLM)
+    and would silently replace the owner's values and stamp. Human edits pass no
+    source (or ``user_confirmed``) and still apply.
+
+    ``propagate`` decides whether a changed brand/category is copied to the
+    siblings (same ``name_normalized``). The default (None) propagates only
+    human edits, i.e. updates without a machine ``enrichment_source``: a pass
+    that propagated its own guesses made the siblings rewrite one another every
+    cycle.
+
     Returns:
-        True if the fact item was found and updated.
+        True if the fact item was found and updated, False if it does not
+        exist or a machine update was refused.
 
     Raises:
         ValueError: If fields is empty or contains a disallowed field name.
@@ -437,6 +512,19 @@ def update_fact_item(
 
     existing = get_fact_item(db, fact_item_id)
     if not existing:
+        return False
+
+    incoming_source = fields.get("enrichment_source")
+    if (
+        existing.get("enrichment_source") == _HUMAN_STAMP
+        and incoming_source
+        and incoming_source != _HUMAN_STAMP
+    ):
+        logger.debug(
+            "update_fact_item: %s is user_confirmed, refused a %r update",
+            fact_item_id[:8],
+            incoming_source,
+        )
         return False
 
     # Validate numeric fields: reject non-numeric values for REAL columns.
@@ -478,18 +566,7 @@ def update_fact_item(
     with db.transaction() as cursor:
         cursor.execute(sql, tuple(params))
 
-    # Record correction events for each changed field
-    for field_name, value in fields.items():
-        old_val = existing.get(field_name)
-        if str(old_val) != str(value):
-            _record_correction(
-                db,
-                entity_type="fact_item",
-                entity_id=fact_item_id,
-                field=field_name,
-                old_value=old_val,
-                new_value=value,
-            )
+    record_item_changes(db, fact_item_id, existing, fields)
 
     # If barcode was set, update item identity
     if "barcode" in fields and fields["barcode"]:
@@ -530,9 +607,11 @@ def update_fact_item(
             logger.debug(f"Identity metadata update for unit_quantity skipped: {e}")
 
     # Sibling propagation: spread brand/category to items with same name
+    if propagate is None:
+        propagate = incoming_source in (None, "", _HUMAN_STAMP)
     propagation_fields = {"brand", "category"}
     changed_propagatable = propagation_fields & set(fields)
-    if changed_propagatable:
+    if propagate and changed_propagatable:
         try:
             name_norm = existing.get("name_normalized") or existing.get("name")
             if name_norm:
@@ -552,6 +631,44 @@ def update_fact_item(
     return True
 
 
+_STAMP_COLUMNS = ("enrichment_source", "enrichment_confidence")
+
+
+def record_item_changes(
+    db: DatabaseManager,
+    item_id: str,
+    before: Mapping[str, object],
+    changes: Mapping[str, object],
+    *,
+    source: str = "system",
+) -> list[str]:
+    """Log one correction event per fact_item field whose value changed.
+
+    The single place the fact_item audit trail is written: ``update_fact_item``
+    and the bulk helpers (sibling propagation, name merges, deletions) all go
+    through it. ``before`` holds the row's values before the write. An
+    unchanged value logs nothing, and neither does a confidence-only change:
+    the stamp's confidence moving alone (0.7 to 0.9) is no correction.
+    Returns the names of the fields logged.
+    """
+    changed = [
+        name for name, value in changes.items() if str(before.get(name)) != str(value)
+    ]
+    if changed == ["enrichment_confidence"]:
+        return []
+    for name in changed:
+        _record_correction(
+            db,
+            entity_type="fact_item",
+            entity_id=item_id,
+            field=name,
+            old_value=before.get(name),
+            new_value=changes[name],
+            source=source,
+        )
+    return changed
+
+
 def _propagate_to_siblings(
     db: DatabaseManager,
     source_item_id: str,
@@ -560,37 +677,40 @@ def _propagate_to_siblings(
 ) -> int:
     """Propagate brand/category to sibling items with the same normalized name.
 
-    Skips items already at user_confirmed enrichment source.
-    Returns number of items updated.
+    Skips siblings stamped by a stronger source (a person, OFF/GS1, a barcode
+    match, jev review, a keyword rule) and siblings that already hold the
+    values, so a repeat writes nothing. Each write is logged as correction
+    events. Returns number of items updated.
     """
+    columns = {_ITEM_FIELD_TO_COLUMN.get(f, f): v for f, v in fields.items()}
     siblings = db.fetchall(
-        "SELECT id, enrichment_source FROM fact_items "
-        "WHERE name_normalized = ? AND id != ? "
+        f"SELECT id, enrichment_source, enrichment_confidence, {', '.join(columns)} "
+        "FROM reliable_fact_items WHERE name_normalized = ? AND id != ? "
         "AND (enrichment_source IS NULL OR enrichment_source != 'user_confirmed')",
         (name_normalized, source_item_id),
     )
-    if not siblings:
-        return 0
-
-    set_parts = []
-    params: list[object] = []
-    for field_name, value in fields.items():
-        column = _ITEM_FIELD_TO_COLUMN.get(field_name, field_name)
-        set_parts.append(f"{column} = ?")
-        params.append(value)
-    set_parts.append("enrichment_source = ?")
-    params.append("sibling_propagation")
-    set_parts.append("enrichment_confidence = ?")
-    params.append(0.90)
-
     count = 0
     for sib in siblings:
+        if sib["enrichment_source"] in _SIBLING_PROTECTED_SOURCES:
+            continue
+        changes: dict[str, object] = {
+            column: value
+            for column, value in columns.items()
+            if str(sib[column] or "") != str(value or "")
+        }
+        if not changes:
+            continue
+        changes["enrichment_source"] = "sibling_propagation"
+        changes["enrichment_confidence"] = 0.90
+        set_parts = [f"{column} = ?" for column in changes]
         with db.transaction() as cursor:
             cursor.execute(
                 f"UPDATE fact_items SET {', '.join(set_parts)} WHERE id = ?",
-                tuple(params) + (sib["id"],),
+                (*changes.values(), sib["id"]),
             )
-            count += 1
+        before = {k: sib[k] for k in (*columns, *_STAMP_COLUMNS)}
+        record_item_changes(db, sib["id"], before, changes)
+        count += 1
 
     if count:
         logger.info(
@@ -666,12 +786,17 @@ def set_fact_location(
     if not parsed:
         return None
 
-    metadata = {
+    metadata: dict[str, Any] = {
         "lat": parsed["lat"],
         "lng": parsed["lng"],
         "place_name": parsed.get("place_name"),
         "raw_url": map_url.strip(),
     }
+    if parsed["lat"] is not None:
+        metadata["coords_source"] = "url"
+    else:
+        _geocode_metadata(metadata)
+        parsed["lat"], parsed["lng"] = metadata["lat"], metadata["lng"]
 
     # Check for existing location annotation
     existing_anns = get_annotations(
@@ -706,6 +831,57 @@ def set_fact_location(
         parsed["lng"],
     )
     return parsed
+
+
+def _geocode_metadata(metadata: dict[str, Any]) -> bool:
+    """Fill ``lat``/``lng`` from the place text when geocoding is enabled.
+
+    The link only named the place (a Google place search), so the place
+    name and address are geocoded (``alibi/utils/geocode.py``). Records the
+    source and Google's precision (``ROOFTOP`` for a building). Returns True
+    when coordinates were added.
+    """
+    from alibi.config import get_config
+    from alibi.utils.geocode import geocode_place
+
+    cfg = get_config()
+    if not cfg.geocode_enabled or not cfg.maps_api_key:
+        return False
+    found = geocode_place(str(metadata.get("place_name") or ""), cfg.maps_api_key)
+    if not found:
+        return False
+    metadata["lat"], metadata["lng"] = found["lat"], found["lng"]
+    metadata["coords_source"] = "google_geocoding"
+    metadata["location_type"] = found.get("location_type")
+    metadata["google_place_id"] = found.get("place_id")
+    return True
+
+
+def fill_missing_location_coordinates(
+    db: DatabaseManager, *, dry_run: bool = False
+) -> dict[str, int]:
+    """Geocode stored fact locations that have a place name but no coordinates."""
+    from alibi.annotations.store import update_annotation
+
+    counts = {"missing": 0, "filled": 0, "not_found": 0}
+    for row in db.fetchall(
+        "SELECT id, metadata FROM annotations WHERE annotation_type = 'location'"
+    ):
+        try:
+            metadata = json.loads(row["metadata"] or "{}")
+        except TypeError, ValueError:
+            continue
+        if metadata.get("lat") is not None or not metadata.get("place_name"):
+            continue
+        counts["missing"] += 1
+        if dry_run:
+            continue
+        if _geocode_metadata(metadata):
+            update_annotation(db, row["id"], metadata=metadata)
+            counts["filled"] += 1
+        else:
+            counts["not_found"] += 1
+    return counts
 
 
 def get_fact_location(db: DatabaseManager, fact_id: str) -> dict[str, Any] | None:
@@ -793,10 +969,93 @@ def get_recent_vendor_locations(
     return results
 
 
+@dataclass
+class DeletionReport:
+    """Outcome of deleting fact items through ``delete_items_recorded``."""
+
+    deleted: int = 0
+    # (item id, reason) of lines the YAML could not take: a re-ingest of their
+    # document would bring them back.
+    yaml_skipped: list[tuple[str, str]] = field(default_factory=list)
+    # Ids whose line the collapse rules skip anyway (no YAML flag needed).
+    rule_covered: list[str] = field(default_factory=list)
+
+
+def delete_items_recorded(
+    db: DatabaseManager,
+    item_ids: Iterable[str],
+    *,
+    reason: str,
+    source: str = "system",
+    flag_yaml: bool = True,
+) -> DeletionReport:
+    """Delete fact items so that they stay deleted, and log each deletion.
+
+    A deleted ``fact_items`` row is rebuilt from its atom by the next
+    re-collapse or re-ingest. So before the row goes, its YAML line gets
+    ``excluded: true`` and its atom is flagged (``confirmed_fields.
+    persist_excluded``); a line the collapse rules already skip as no product
+    (``clouds.collapse.is_non_product_name``) needs no flag. Every deleted row
+    leaves a ``deleted`` correction event naming it, with ``reason`` as its
+    source detail.
+
+    ``flag_yaml=False`` is for a copy that the collapse itself drops again (the
+    same line read from another document of the fact): flagging it would also
+    flag the copy that stays, and the line would vanish from the next collapse.
+    """
+    from alibi.clouds.collapse import is_non_product_name
+    from alibi.services.confirmed_fields import persist_excluded
+
+    ids = list(dict.fromkeys(item_ids))
+    report = DeletionReport()
+    if not ids:
+        return report
+    rows: dict[str, Any] = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        marks = ",".join("?" for _ in chunk)
+        for row in db.fetchall(
+            "SELECT id, name, total_price, enrichment_source FROM fact_items "  # nosec B608
+            f"WHERE id IN ({marks})",
+            tuple(chunk),
+        ):
+            rows[row["id"]] = row
+    flag: list[str] = []
+    for item_id, row in rows.items():
+        if not flag_yaml or (
+            row["enrichment_source"] != "tip"
+            and is_non_product_name(row["name"], row["total_price"])
+        ):
+            report.rule_covered.append(item_id)
+        else:
+            flag.append(item_id)
+    if flag:
+        written = persist_excluded(db, flag, reason=reason)
+        report.yaml_skipped = list(written.skipped)
+    report.deleted = v2_store.delete_fact_items(db, list(rows))
+    for item_id, row in rows.items():
+        _record_correction(
+            db,
+            entity_type="fact_item",
+            entity_id=item_id,
+            field="deleted",
+            old_value=f"{row['name']} ({row['total_price']}): {reason}",
+            new_value=None,
+            source=source,
+        )
+    return report
+
+
 def delete_fact_item(db: DatabaseManager, item_id: str) -> bool:
-    """Delete a single fact item by ID. Returns True if it existed."""
-    count = v2_store.delete_fact_items(db, [item_id])
-    return count > 0
+    """Delete a single fact item by ID. Returns True if it existed.
+
+    The line stays deleted through a re-collapse and a re-ingest of its
+    document (see ``delete_items_recorded``).
+    """
+    report = delete_items_recorded(
+        db, [item_id], reason="deleted by user", source="user"
+    )
+    return report.deleted > 0
 
 
 def cleanup_orphaned_annotations(db: DatabaseManager) -> int:

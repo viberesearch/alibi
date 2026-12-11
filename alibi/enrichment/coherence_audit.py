@@ -117,6 +117,8 @@ class ApplyCoherenceResult:
     applied: list[CoherenceFinding] = field(default_factory=list)
     propagated_rows: int = 0
     rebuilt_stars: int = 0
+    # confirmed_fields.PersistReport of the YAML write-back, None if it failed
+    yaml: Any = None
 
 
 def _candidate_rows(
@@ -127,7 +129,7 @@ def _candidate_rows(
     sql = (
         "SELECT fi.id, fi.name, fi.comparable_name, fi.category_path, "
         "       fi.unit, fi.unit_quantity, f.vendor "
-        "FROM fact_items fi JOIN facts f ON f.id = fi.fact_id "
+        "FROM reliable_fact_items fi JOIN facts f ON f.id = fi.fact_id "
         "WHERE (fi.enrichment_source IS NULL "
         "       OR fi.enrichment_source != 'user_confirmed') "
         "  AND (fi.comparable_name IS NOT NULL OR fi.category_path IS NOT NULL) "
@@ -144,7 +146,7 @@ def _candidate_rows(
 def _allowed_category_paths(db: DatabaseManager) -> list[str]:
     conn = db.get_connection()
     rows = conn.execute(
-        "SELECT DISTINCT category_path FROM fact_items "
+        "SELECT DISTINCT category_path FROM reliable_fact_items "
         "WHERE category_path IS NOT NULL AND category_path != '' "
         "ORDER BY category_path"
     ).fetchall()
@@ -299,6 +301,12 @@ def load_approved_findings(path: Path) -> list[CoherenceFinding]:
     return approved
 
 
+def _merge_fields(acc: dict[str, list[str]], item_id: str, fields: list[str]) -> None:
+    """Add ``fields`` for ``item_id``: a row can be a finding and a sibling."""
+    have = acc.setdefault(item_id, [])
+    have.extend(f for f in fields if f not in have)
+
+
 def apply_coherence_fixes(
     db: DatabaseManager, findings: list[CoherenceFinding]
 ) -> ApplyCoherenceResult:
@@ -318,6 +326,7 @@ def apply_coherence_fixes(
     from alibi.services.item_stars import rebuild_item_stars
 
     result = ApplyCoherenceResult()
+    to_persist: dict[str, list[str]] = {}
     conn = db.get_connection()
     for f in findings:
         if f.suggested_comparable_name is None and f.suggested_category_path is None:
@@ -348,17 +357,47 @@ def apply_coherence_fixes(
             logger.warning("Coherence fix skipped, item gone: %s", f.item_id[:8])
             continue
         result.applied.append(f)
+        fields = [
+            name
+            for name, value in (
+                ("comparable_name", f.suggested_comparable_name),
+                ("category_path", f.suggested_category_path),
+            )
+            if value is not None
+        ]
+        _merge_fields(to_persist, f.item_id, fields)
         # Propagate to same-name siblings that still differ.
-        sib = conn.execute(
-            f"UPDATE fact_items SET {set_clause} "  # nosec B608
-            "WHERE name = ? AND id != ? "
-            "  AND (enrichment_source IS NULL "
-            "       OR enrichment_source != 'user_confirmed') "
-            f"  AND ({' OR '.join(diff_conds)})",
-            params + [f.name, f.item_id] + diff_params,
-        )
-        result.propagated_rows += sib.rowcount
+        sib_ids = [
+            r[0]
+            for r in conn.execute(
+                "SELECT id FROM reliable_fact_items "
+                "WHERE name = ? AND id != ? "
+                "  AND (enrichment_source IS NULL "
+                "       OR enrichment_source != 'user_confirmed') "
+                f"  AND ({' OR '.join(diff_conds)})",  # nosec B608
+                [f.name, f.item_id] + diff_params,
+            ).fetchall()
+        ]
+        if sib_ids:
+            marks = ",".join("?" for _ in sib_ids)
+            conn.execute(
+                f"UPDATE fact_items SET {set_clause} "  # nosec B608
+                f"WHERE id IN ({marks})",
+                params + sib_ids,
+            )
+        result.propagated_rows += len(sib_ids)
+        for sid in sib_ids:
+            _merge_fields(to_persist, sid, fields)
     conn.commit()
+    if to_persist:
+        # Write the fixes into the YAMLs (siblings sit in other documents'
+        # YAMLs), so a re-ingest keeps them. A failure leaves the DB fix.
+        from alibi.services.confirmed_fields import persist_confirmed
+
+        try:
+            result.yaml = persist_confirmed(db, to_persist)
+        except Exception:
+            logger.exception("Coherence fixes not written to the YAMLs")
     if result.applied:
         result.rebuilt_stars = rebuild_item_stars(db)
     return result

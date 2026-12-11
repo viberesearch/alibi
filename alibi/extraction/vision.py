@@ -10,11 +10,13 @@ and to legacy single-stage vision (ollama_model) when verification fails.
 """
 
 import base64
+import functools
 import io
 import json
 import logging
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -264,6 +266,28 @@ def extract_json_from_response(response_text: str) -> dict[str, Any]:
 # ------------------------------------------------------------------
 
 
+def _finalizes_time(
+    func: Callable[..., dict[str, Any]],
+) -> Callable[..., dict[str, Any]]:
+    """Run :func:`finalize_time` on every result of an extraction entry point.
+
+    One hook for all branches (parser-only, micro-prompt, correction, full LLM,
+    cloud, fallbacks) so a new branch cannot skip the printed AM/PM marker or
+    the hour/minute validity rule. The OCR text is the result's ``raw_text``.
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        from alibi.extraction.text_parser import finalize_time
+
+        result = func(*args, **kwargs)
+        finalize_time(result, result.get("raw_text"))
+        return result
+
+    return wrapper
+
+
+@_finalizes_time
 def extract_from_image(
     image_path: Path,
     doc_type: str | None = "receipt",
@@ -315,17 +339,20 @@ def extract_from_image(
         verify_extraction,
     )
 
+    ocr_text = ""
     try:
         import time
 
         t_start = time.monotonic()
 
         # Stage 1: OCR
+        ocr_prov: dict[str, Any] = {}
         ocr_text, was_enhanced = ocr_image_with_retry(
             image_path,
             ollama_url=ollama_url,
             timeout=config.ocr_timeout,
             country=country,
+            provenance=ocr_prov,
         )
         t_ocr = time.monotonic()
         logger.info(
@@ -507,6 +534,9 @@ def extract_from_image(
         # Store confidence + timing + OCR metadata
         extracted["_two_stage_confidence"] = verification.confidence
         extracted["_ocr_enhanced"] = was_enhanced
+        if ocr_prov.get("model"):
+            _apply_ocr_cross_check(extracted, ocr_prov, doc_type or "receipt")
+            extracted["_ocr_route"] = ocr_prov.get("route")
         t_total = time.monotonic() - t_start
         extracted["_timing"] = {
             "ocr_s": round(t_ocr - t_start, 2),
@@ -527,10 +557,14 @@ def extract_from_image(
         # keep whichever result scores better. Independent of the global Gemini
         # toggle — this is the targeted escalation for rotated / faded / low-res
         # docs the local pipeline cannot read correctly.
+        from alibi.extraction.text_parser import apply_printed_meridiem
+
+        apply_printed_meridiem(extracted, ocr_text)
         escalated = _maybe_escalate_to_cloud(
             image_path, doc_type or "receipt", extracted, verification, ocr_text
         )
         if escalated is not extracted:
+            apply_printed_meridiem(escalated, ocr_text)
             return escalated
 
         # If still very low confidence and cloud didn't rescue it, fall back to
@@ -542,7 +576,12 @@ def extract_from_image(
                 f"falling back to vision"
             )
             return _fallback_vision(
-                image_path, doc_type or "receipt", ollama_url, model, timeout
+                image_path,
+                doc_type or "receipt",
+                ollama_url,
+                model,
+                timeout,
+                ocr_text=ocr_text,
             )
 
         return extracted
@@ -554,7 +593,12 @@ def extract_from_image(
             f"falling back to vision"
         )
         return _fallback_vision(
-            image_path, doc_type or "receipt", ollama_url, model, timeout
+            image_path,
+            doc_type or "receipt",
+            ollama_url,
+            model,
+            timeout,
+            ocr_text=ocr_text,
         )
     except (httpx.TimeoutException, httpx.ConnectError) as e:
         # OCR timeout that wasn't converted — defense-in-depth
@@ -562,10 +606,16 @@ def extract_from_image(
             f"OCR timeout for {image_path.name}: {e}, " f"falling back to vision"
         )
         return _fallback_vision(
-            image_path, doc_type or "receipt", ollama_url, model, timeout
+            image_path,
+            doc_type or "receipt",
+            ollama_url,
+            model,
+            timeout,
+            ocr_text=ocr_text,
         )
 
 
+@_finalizes_time
 def extract_from_images(
     image_paths: list[Path],
     doc_type: str | None = "receipt",
@@ -615,6 +665,43 @@ def extract_from_images(
             hints=hints,
         )
 
+    page_engines: list[str] = []
+    page_routes: list[str] = []
+    extracted = _extract_pages(
+        image_paths,
+        doc_type,
+        ollama_url,
+        timeout,
+        skip_llm_threshold,
+        country,
+        hints,
+        page_engines,
+        page_routes,
+    )
+    if page_engines:
+        # One engine per page, in page order ("apple-vision+glm-ocr").
+        extracted["_ocr_model"] = "+".join(dict.fromkeys(page_engines))
+    if page_routes:
+        extracted["_ocr_route"] = "+".join(dict.fromkeys(page_routes))
+    return extracted
+
+
+def _extract_pages(
+    image_paths: list[Path],
+    doc_type: str | None,
+    ollama_url: str | None,
+    timeout: float,
+    skip_llm_threshold: float | None,
+    country: str | None,
+    hints: ParserHints | None,
+    page_engines: list[str],
+    page_routes: list[str] | None = None,
+) -> dict[str, Any]:
+    """Multi-page body of :func:`extract_from_images`.
+
+    Appends the OCR engine that produced each page's kept text to
+    ``page_engines`` and how the page was read to ``page_routes``.
+    """
     config = get_config()
     ollama_url = ollama_url or config.ollama_url
 
@@ -627,9 +714,18 @@ def extract_from_images(
         if not path.exists():
             raise VisionExtractionError(f"Image file not found: {path}")
         try:
+            prov: dict[str, Any] = {}
             text, was_enhanced = ocr_image_with_retry(
-                path, ollama_url=ollama_url, timeout=config.ocr_timeout, country=country
+                path,
+                ollama_url=ollama_url,
+                timeout=config.ocr_timeout,
+                country=country,
+                provenance=prov,
             )
+            if prov.get("model"):
+                page_engines.append(prov["model"])
+            if prov.get("route") and page_routes is not None:
+                page_routes.append(prov["route"])
             page_texts.append(f"--- PAGE {i + 1} ---\n{text}")
             logger.debug(
                 f"OCR page {i + 1}: {len(text)} chars"
@@ -826,6 +922,61 @@ def _extraction_quality(extracted: dict[str, Any], ocr_text: str) -> float:
     return score
 
 
+def _apply_ocr_cross_check(
+    extracted: dict[str, Any], ocr_prov: dict[str, Any], doc_type: str
+) -> None:
+    """Record the OCR engine and cross-check the total with the other reading.
+
+    Both readings contain the extracted total: confidence + agree boost
+    (only at or above the review threshold). The other reading parses to a
+    different total: needs_review.
+    """
+    extracted["_ocr_model"] = ocr_prov["model"]
+    apply_total_cross_check(extracted, ocr_prov.get("other_text") or "", doc_type)
+
+
+def apply_total_cross_check(
+    extracted: dict[str, Any], other_text: str, doc_type: str
+) -> None:
+    """Cross-check the extracted total with the other OCR reading.
+
+    Records ``_ocr_cross_check``; agreement boosts confidence (see
+    :func:`_apply_ocr_cross_check`), disagreement and a "partial" agreement
+    (the kept reading lacks header fields the other one has) set
+    ``_cv_needs_review``.
+    """
+    from alibi.extraction.ocr_select import REVIEW_CONFIDENCE, cross_check_total
+
+    total = extracted.get("total") or extracted.get("amount")
+    check = cross_check_total(
+        total, other_text, doc_type, kept_text=extracted.get("raw_text")
+    )
+    if check is None:
+        return
+    extracted["_ocr_cross_check"] = check
+    if check == "partial":
+        logger.warning(
+            "Kept OCR reading lacks header fields the other one has; "
+            "flagging for review"
+        )
+        extracted["_cv_needs_review"] = True
+    elif check == "agree":
+        boost = get_config().apple_vision_agree_boost
+        conf = float(extracted.get("_two_stage_confidence") or 0.0)
+        # The boost never lifts a document out of review (pipeline flags
+        # confidence below REVIEW_CONFIDENCE).
+        if isinstance(boost, (int, float)) and conf >= REVIEW_CONFIDENCE:
+            extracted["_two_stage_confidence"] = min(1.0, conf + boost)
+    else:
+        logger.warning(
+            "OCR readings disagree on the total (%s); flagging for review", total
+        )
+        extracted["_cv_needs_review"] = True
+        # Persisted cause: items that add up to the disputed total cannot
+        # clear this flag (see alibi.clouds.review).
+        extracted["_ocr_total_disagree"] = True
+
+
 def _maybe_escalate_to_cloud(
     image_path: Path,
     doc_type: str,
@@ -904,6 +1055,8 @@ def _maybe_escalate_to_cloud(
         )
         return extracted
 
+    _keep_printed_date(cloud, ocr_text, image_path.name)
+
     from alibi.extraction.verification import verify_extraction
 
     cloud_ver = verify_extraction(cloud, ocr_text=ocr_text)
@@ -919,17 +1072,72 @@ def _maybe_escalate_to_cloud(
     return cloud
 
 
+def _date_parts(iso: str) -> tuple[int, int, int] | None:
+    """(year, month, day) of an ISO date string, or None."""
+    try:
+        y, m, d = (int(p) for p in str(iso)[:10].split("-"))
+    except ValueError:
+        return None
+    return y, m, d
+
+
+def _keep_printed_date(cloud: dict[str, Any], ocr_text: str, name: str) -> None:
+    """Undo a cloud date that reorders the date printed on the document.
+
+    The cloud model reads "13-Nov-26" as 2013-11-26 (year first). When the
+    heuristic parser finds a date in the OCR text and the cloud date is the
+    same day, month and two-digit year in another order with an earlier year,
+    the printed date is kept. Any other disagreement is left to the cloud.
+    """
+    from alibi.extraction.text_parser import _extract_date_time
+
+    printed: dict[str, Any] = {}
+    _extract_date_time(ocr_text or "", printed, [])
+    p = _date_parts(printed.get("date", ""))
+    c = _date_parts(cloud.get("date", ""))
+    if not p or not c or p[0] <= c[0]:
+        # Same year: a day/month swap is left to the cloud (MM/DD receipts).
+        # An earlier printed year is the parser's misread ("26/11/13").
+        return
+    if sorted((p[0] % 100, p[1], p[2])) == sorted((c[0] % 100, c[1], c[2])):
+        logger.info(
+            "Cloud date %s reorders the printed date %s for %s; keeping %s",
+            cloud.get("date"),
+            printed["date"],
+            name,
+            printed["date"],
+        )
+        cloud["date"] = printed["date"]
+
+
 def _fallback_vision(
     image_path: Path,
     doc_type: str = "receipt",
     ollama_url: str | None = None,
     model: str | None = None,
     timeout: float = DEFAULT_LLM_TIMEOUT,
+    ocr_text: str | None = None,
 ) -> dict[str, Any]:
     """Fallback when 3-stage pipeline fails or produces low confidence.
 
     Routes to Gemini Vision when enabled, otherwise uses legacy Ollama vision.
+    ``ocr_text`` is the stage-1 reading, when there is one; it lets the
+    printed AM/PM marker and the time validity rule apply to the result.
     """
+    from alibi.extraction.text_parser import finalize_time
+
+    result = _fallback_vision_result(image_path, doc_type, ollama_url, model, timeout)
+    finalize_time(result, ocr_text or result.get("raw_text"))
+    return result
+
+
+def _fallback_vision_result(
+    image_path: Path,
+    doc_type: str,
+    ollama_url: str | None,
+    model: str | None,
+    timeout: float,
+) -> dict[str, Any]:
     config = get_config()
     if config.gemini_extraction_enabled:
         try:
@@ -1074,7 +1282,12 @@ def _call_ollama_vision(
                     "prompt": prompt,
                     "images": images_b64,
                     "stream": False,
-                    "options": {"temperature": 0.1},
+                    "options": {
+                        "temperature": 0.1,
+                        # Cap output: a looping vision model otherwise runs
+                        # until the HTTP timeout.
+                        "num_predict": get_config().ollama_num_predict_escalated,
+                    },
                 },
             )
             response.raise_for_status()

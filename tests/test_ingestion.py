@@ -708,6 +708,75 @@ class TestDisambiguateDate:
         # Jan 3 is 58 days from file, March 1 is 1 day -> March 1
         assert result == date(2026, 3, 1)
 
+    def test_country_convention_beats_file_date(self) -> None:
+        from alibi.normalizers.dates import disambiguate_date
+
+        # A photo taken May 10 of a receipt printed "05/02/2026" in Cyprus
+        # (day first): 5 February, however close May 5 is to the file.
+        kwargs = {"file_date": date(2026, 5, 10), "reference_date": date(2026, 6, 1)}
+        assert disambiguate_date(
+            date(2026, 2, 5), "05/02/2026", country="CY", **kwargs
+        ) == date(2026, 2, 5)
+
+    def test_us_reads_month_first(self) -> None:
+        from alibi.normalizers.dates import disambiguate_date
+
+        assert disambiguate_date(
+            date(2026, 2, 5),
+            "05/02/2026",
+            country="US",
+            file_date=date(2026, 5, 10),
+            reference_date=date(2026, 6, 1),
+        ) == date(2026, 5, 2)
+
+    def test_canada_keeps_proximity(self) -> None:
+        from alibi.normalizers.dates import disambiguate_date
+
+        assert disambiguate_date(
+            date(2026, 2, 5),
+            "05/02/2026",
+            country="CA",
+            file_date=date(2026, 5, 10),
+            reference_date=date(2026, 6, 1),
+        ) == date(2026, 5, 2)
+
+    def test_dotted_date_is_day_first_without_a_country(self) -> None:
+        from alibi.normalizers.dates import disambiguate_date
+
+        assert disambiguate_date(
+            date(2026, 1, 3),
+            "03.01.2026",
+            file_date=date(2026, 3, 2),
+            reference_date=date(2026, 4, 1),
+        ) == date(2026, 1, 3)
+
+    def test_convention_still_rejects_a_future_reading(self) -> None:
+        from datetime import timedelta
+
+        from alibi.normalizers.dates import disambiguate_date
+
+        future = date.today() + timedelta(days=60)
+        if future.day > 12:
+            future = future.replace(day=12)
+        parsed = future
+        swapped = date(parsed.year, parsed.day, parsed.month)
+        raw = f"{parsed.day:02d}/{parsed.month:02d}/{parsed.year}"
+        if parsed.day == parsed.month or swapped > date.today():
+            return  # no past reading exists for this calendar day
+        assert disambiguate_date(parsed, raw, country="CY") == swapped
+
+    def test_result_does_not_depend_on_file_date(self) -> None:
+        from alibi.normalizers.dates import disambiguate_date
+
+        parsed = date(2026, 2, 5)
+        results = {
+            disambiguate_date(
+                parsed, "05/02/2026", country="GR", file_date=d, reference_date=d
+            )
+            for d in (date(2026, 2, 6), date(2026, 5, 10), date(2026, 11, 1), None)
+        }
+        assert results == {date(2026, 2, 5)}
+
     def test_iso_raw_date_never_swapped(self) -> None:
         from alibi.normalizers.dates import disambiguate_date
 

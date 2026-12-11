@@ -66,8 +66,11 @@ def build_export_payload(db: DatabaseManager) -> dict[str, Any]:
     facts = list_facts(db, limit=100_000)
     all_items: list[dict[str, Any]] = []
     for fact in facts:
-        items = get_fact_items(db, fact["id"])
-        all_items.extend(items)
+        # A fact marked ``items_unreliable`` (item names are OCR hallucinations)
+        # is exported with its amounts but without its items; the marker is
+        # local bookkeeping, not part of the receiver's schema.
+        if not fact.pop("items_unreliable", 0):
+            all_items.extend(get_fact_items(db, fact["id"]))
 
     # Sanitize numeric fields: non-numeric values → None (defense-in-depth).
     # SQLite may store "" or text strings for columns that PostgreSQL expects

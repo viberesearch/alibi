@@ -119,6 +119,29 @@ def parse_date(value: Any) -> date | None:
 _AMBIGUOUS_NUMERIC_DATE = re.compile(r"^\d{1,2}[./-]\d{1,2}[./-]\d{2,4}(?:\s.*)?$")
 
 
+# Jurisdictions that print month-first (US) or both orders (CA). Every other
+# known jurisdiction (CY, GR, RU, KZ, TR, EU, GB, ...) prints day-first.
+_MDY_COUNTRIES = frozenset({"US"})
+_MIXED_ORDER_COUNTRIES = frozenset({"CA"})
+
+
+def _convention_order(country: str | None, raw_value: str) -> str | None:
+    """The printed day/month order the country's convention dictates.
+
+    ``"dmy"`` / ``"mdy"``, or ``None`` when the convention does not decide
+    (unknown country with a slash or dash, or Canada, where both are printed).
+    A dot-separated date (``03.01.2026``) is day-first everywhere except the US.
+    """
+    code = (country or "").strip().upper()
+    if code in _MDY_COUNTRIES:
+        return "mdy"
+    if code in _MIXED_ORDER_COUNTRIES:
+        return None
+    if code:
+        return "dmy"
+    return "dmy" if "." in str(raw_value) else None
+
+
 def disambiguate_date(
     parsed: date,
     raw_value: str,
@@ -126,15 +149,20 @@ def disambiguate_date(
     reference_date: date | None = None,
     file_date: date | None = None,
     date_format_hint: str | None = None,
+    country: str | None = None,
 ) -> date:
     """Resolve ambiguous DD/MM vs MM/DD dates using contextual signals.
 
     When a date like "03/05/2026" could be March 5 or May 3, uses:
     1. Future-date rejection: if parsed date is in the future but the
        swapped interpretation isn't, prefer the past/present date.
-    2. File metadata proximity: prefer the interpretation closer to the
-       file creation/modification date.
-    3. Reference date proximity: prefer the interpretation closer to the
+    2. The printed convention of the document's country (day-first outside
+       the US, month-first in the US; see ``_convention_order``). A photo's
+       file date says when it was taken, not what the receipt prints, so it
+       never overrides the convention.
+    3. File metadata proximity: prefer the interpretation closer to the
+       file creation/modification date (only when no convention applies).
+    4. Reference date proximity: prefer the interpretation closer to the
        reference date (e.g., extraction date, upload date).
 
     Args:
@@ -142,6 +170,7 @@ def disambiguate_date(
         raw_value: The original date string for swap analysis.
         reference_date: When the document was processed/uploaded.
         file_date: File creation or modification date.
+        country: Jurisdiction code of the document (``CY``, ``US``, ...).
 
     Returns:
         The best date interpretation.
@@ -176,6 +205,11 @@ def disambiguate_date(
     today = date.today()
     ref = reference_date or file_date or today
 
+    # A US document prints month-first without exception: the day-first
+    # reading is never the better one, so no proximity rule may pick it.
+    if _convention_order(country, raw_value) == "mdy":
+        return swapped
+
     # Rule 1: Future-date rejection.
     parsed_future = parsed > today
     swapped_future = swapped > today
@@ -183,6 +217,13 @@ def disambiguate_date(
         return swapped
     if swapped_future and not parsed_future:
         return parsed
+
+    # Rule 1b: the country's printed convention decides what is left.
+    order = _convention_order(country, raw_value)
+    if order == "dmy":
+        return parsed
+    if order == "mdy":
+        return swapped
 
     # Rule 2: Proximity to file creation date.
     if file_date:
@@ -198,6 +239,48 @@ def disambiguate_date(
         return parsed if parsed_dist < swapped_dist else swapped
 
     # Default: keep the original European interpretation.
+    return parsed
+
+
+_SLASH_DATE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})(?![\d/])")
+
+
+def us_date_from_text(parsed: date, ocr_text: str) -> date:
+    """The month-first reading of a printed date, for a US document.
+
+    A model (or the day-first parser) reads ``12/05/2026`` as 12 May; a US
+    receipt prints 5 December. When ``parsed`` equals the day-first reading of
+    a printed ``a/b/yyyy`` date and the month-first reading is a real, different
+    date, the month-first one is returned. A document that prints ``parsed``
+    itself month-first (or in any other form) keeps it.
+    """
+    swapped: set[date] = set()
+    printed_mdy: set[date] = set()
+    for m in _SLASH_DATE.finditer(ocr_text):
+        first, second = int(m.group(1)), int(m.group(2))
+        year = int(m.group(3))
+        year = year + 2000 if year < 100 else year
+        try:
+            printed_mdy.add(date(year, first, second))
+        except ValueError:
+            pass
+        if first <= 12 and second <= 12 and first != second:
+            try:
+                swapped.add(date(year, second, first))  # the day-first reading
+            except ValueError:
+                pass
+    if parsed in printed_mdy or parsed not in swapped:
+        return parsed
+    # parsed is a day-first reading: the month-first one is the printed date.
+    for m in _SLASH_DATE.finditer(ocr_text):
+        first, second = int(m.group(1)), int(m.group(2))
+        year = int(m.group(3))
+        year = year + 2000 if year < 100 else year
+        try:
+            if date(year, second, first) == parsed:
+                return date(year, first, second)
+        except ValueError:
+            continue
     return parsed
 
 

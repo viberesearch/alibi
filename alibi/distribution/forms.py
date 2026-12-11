@@ -182,7 +182,7 @@ def _build_summary(
         SELECT
             COALESCE(fi.category, 'uncategorized') as category,
             SUM(CAST(fi.total_price AS REAL)) as total
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         JOIN facts f ON fi.fact_id = f.id
         WHERE f.fact_type IN ('purchase', 'subscription_payment'){cat_date_sql}
         GROUP BY COALESCE(fi.category, 'uncategorized')
@@ -254,7 +254,7 @@ def _build_detailed(
         SELECT
             COALESCE(fi.category, 'uncategorized') as category,
             SUM(CAST(fi.total_price AS REAL)) as total
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         JOIN facts f ON fi.fact_id = f.id
         WHERE f.fact_type IN ('purchase', 'subscription_payment'){cat_date_sql}
         GROUP BY COALESCE(fi.category, 'uncategorized')
@@ -281,7 +281,7 @@ def _build_detailed(
             fi.quantity,
             fi.unit_price,
             fi.total_price
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         JOIN facts f ON fi.fact_id = f.id
         WHERE f.fact_type IN ('purchase', 'subscription_payment'){li_date_sql}
         ORDER BY fi.category, fi.name
@@ -420,7 +420,7 @@ def _build_analytical(
         SELECT
             COALESCE(fi.category, 'uncategorized') as category,
             SUM(CAST(fi.total_price AS REAL)) as amount
-        FROM fact_items fi
+        FROM reliable_fact_items fi
         JOIN facts f ON fi.fact_id = f.id
         WHERE f.fact_type IN ('purchase', 'subscription_payment'){cat_date_sql}
         GROUP BY COALESCE(fi.category, 'uncategorized')
@@ -529,7 +529,7 @@ def _build_tabular(
             CAST(total_amount AS REAL) as amount,
             COALESCE(currency, 'EUR') as currency,
             COALESCE(
-                (SELECT fi.category FROM fact_items fi
+                (SELECT fi.category FROM reliable_fact_items fi
                  WHERE fi.fact_id = f.id
                  LIMIT 1),
                 ''

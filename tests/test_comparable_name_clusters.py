@@ -334,6 +334,43 @@ class TestApply:
         }
         assert names == {"artichokes"}
 
+    def test_apply_skips_confirmed_rows_and_logs_the_rest(self, db):
+        _seed_fact_item(
+            db, "m1", "A", comparable_name="artichoke", comparable_unit="kg"
+        )
+        _seed_fact_item(
+            db, "m2", "B", comparable_name="artichoke", comparable_unit="kg"
+        )
+        db.get_connection().execute(
+            "UPDATE fact_items SET enrichment_source = 'user_confirmed' "
+            "WHERE id = 'm2'"
+        )
+        db.get_connection().commit()
+        cluster = MergeCluster(
+            canonical="artichokes",
+            comparable_unit="kg",
+            members=[
+                NameStat("artichokes", "kg", 0),
+                NameStat("artichoke", "kg", 2),
+            ],
+        )
+
+        result = apply_name_merges(db, [cluster])
+
+        assert (result.rewritten_rows, result.skipped_confirmed) == (1, 1)
+        rows = {
+            r["id"]: r["comparable_name"]
+            for r in db.fetchall("SELECT id, comparable_name FROM fact_items")
+        }
+        assert rows == {"m1": "artichokes", "m2": "artichoke"}
+        events = db.fetchall(
+            "SELECT entity_id, old_value, new_value FROM correction_events "
+            "WHERE field = 'comparable_name'"
+        )
+        assert [(e["entity_id"], e["new_value"]) for e in events] == [
+            ("m1", "artichokes")
+        ]
+
     def test_apply_respects_unit_boundary(self, db):
         # Same name in a different unit must NOT be rewritten by a kg cluster.
         _seed_fact_item(db, "k1", "X", comparable_name="herb", comparable_unit="kg")

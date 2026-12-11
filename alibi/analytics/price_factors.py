@@ -80,7 +80,7 @@ def analyze_price_factors(
 SELECT fi.id, fi.comparable_name, fi.comparable_unit_price,
        fi.product_variant, fi.brand, fi.category,
        f.vendor
-FROM fact_items fi
+FROM reliable_fact_items fi
 JOIN facts f ON fi.fact_id = f.id
 WHERE {where}
 ORDER BY fi.comparable_name

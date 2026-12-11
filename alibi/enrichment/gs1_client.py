@@ -198,7 +198,7 @@ def _find_brand_by_company_prefix(
     from the same manufacturer share a GS1 company prefix.
     """
     row = db.fetchone(
-        "SELECT brand FROM fact_items "
+        "SELECT brand FROM reliable_fact_items "
         "WHERE barcode LIKE ? "
         "AND brand IS NOT NULL AND brand != '' "
         "LIMIT 1",

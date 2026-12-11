@@ -126,13 +126,17 @@ def test_merge_vendors_success(db: MagicMock) -> None:
         result = svc.merge_vendors(db, id_a, id_b)
 
     assert result is True
-    # Check member re-assignment and deletion were issued
-    assert ctx.execute.call_count == 2
-    member_update = ctx.execute.call_args_list[0]
+    # Duplicate members dropped, members re-assigned, identity deleted
+    assert ctx.execute.call_count == 3
+    dedup = ctx.execute.call_args_list[0]
+    assert "DELETE FROM identity_members" in dedup[0][0]
+    assert dedup[0][1] == (id_b, id_a)
+
+    member_update = ctx.execute.call_args_list[1]
     assert "UPDATE identity_members" in member_update[0][0]
     assert member_update[0][1] == (id_a, id_b)
 
-    deletion = ctx.execute.call_args_list[1]
+    deletion = ctx.execute.call_args_list[2]
     assert "DELETE FROM identities" in deletion[0][0]
     assert deletion[0][1] == (id_b,)
 

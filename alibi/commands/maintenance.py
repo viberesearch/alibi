@@ -321,15 +321,21 @@ def db_cleanup_duplicates(dry_run: bool) -> None:
 
     Finds and fixes three data quality issues:
 
-    1. Duplicate items within the same fact (same name + total_price)
+    1. Duplicate items of one fact that come from different documents (the same
+       receipt scanned twice). Repeats within one document are real repeat
+       purchases and stay, as in collapse.
 
     2. Facts with "BARCODE: ..." as vendor name
 
-    3. Non-product line items (discounts, price-change annotations)
-    """
-    import re
+    3. Non-product line items (discounts, totals, tax and payment lines), by the
+       same rule collapse uses.
 
-    from alibi.db import v2_store
+    Every deletion leaves a correction event and marks the line ``excluded`` in
+    the document's YAML, so a re-ingest does not bring it back. The default is a
+    dry run that lists everything; --execute applies it.
+    """
+    from alibi.clouds.collapse import is_non_product_name
+    from alibi.services.correction import delete_items_recorded
 
     db_manager = get_db()
     if not db_manager.is_initialized():
@@ -339,32 +345,18 @@ def db_cleanup_duplicates(dry_run: bool) -> None:
     mode = "DRY RUN" if dry_run else "EXECUTE"
     console.print(f"[bold blue]Cleanup Duplicates ({mode})[/bold blue]\n")
 
-    items_to_delete: list[str] = []
+    items_to_delete: dict[str, str] = {}  # item id -> reason
     vendor_fixes: list[tuple[str, str, str]] = []  # (fact_id, old, new)
 
-    # --- 1. Duplicate items within same fact ---
-    dupes = db_manager.fetchall(
-        "SELECT a.id AS keep_id, b.id AS drop_id, "
-        "a.fact_id, a.name, a.total_price "
-        "FROM fact_items a "
-        "JOIN fact_items b ON a.fact_id = b.fact_id "
-        "  AND LOWER(TRIM(a.name)) = LOWER(TRIM(b.name)) "
-        "  AND a.total_price = b.total_price "
-        "  AND a.id < b.id"
-    )
-
-    if dupes:
-        console.print(f"[yellow]Duplicate items:[/yellow] {len(dupes)} pairs")
-        seen_drop: set[str] = set()
-        for row in dupes:
-            drop_id = row[1]
-            if drop_id in seen_drop:
-                continue
-            seen_drop.add(drop_id)
-            items_to_delete.append(drop_id)
+    # --- 1. Duplicate items from different documents of the same fact ---
+    drops = _cross_document_duplicates(db_manager)
+    if drops:
+        console.print(f"[yellow]Duplicate items:[/yellow] {len(drops)}")
+        for item_id, fact_id, name, price in drops:
+            items_to_delete[item_id] = _DUPLICATE_REASON
             if not is_quiet():
                 console.print(
-                    f"  fact {row[2][:8]}.. | {row[3]} @ {row[4]} | drop {drop_id[:8]}.."
+                    f"  fact {fact_id[:8]}.. | {name} @ {price} | drop {item_id[:8]}.."
                 )
     else:
         console.print("[green]No duplicate items found.[/green]")
@@ -385,47 +377,21 @@ def db_cleanup_duplicates(dry_run: bool) -> None:
     else:
         console.print("[green]No BARCODE vendor facts.[/green]")
 
-    # --- 3. Non-product line items ---
-    non_product_patterns = [
-        re.compile(r"^FROM\s+[\d.,]+\s+TO\s+[\d.,]+", re.IGNORECASE),
-        re.compile(r"\d+%\s*OFF\b", re.IGNORECASE),
-        re.compile(r"^\d+\s+ea\s+[\d.,]+$", re.IGNORECASE),
-        re.compile(r"^VAT\d?\s+\d+", re.IGNORECASE),
-        re.compile(r"^Subtotal$", re.IGNORECASE),
-    ]
-    non_product_keywords = {"discount", "coupon"}
-    total_line_names = {"total", "σynoao", "σynοδο", "συνολο", "σύνολο"}
-
-    all_items = db_manager.fetchall("SELECT id, name, total_price FROM fact_items")
-
-    non_product_ids: list[str] = []
-    for row in all_items:
-        item_id, name, price = row[0], row[1] or "", row[2]
-        name_stripped = name.strip()
-        if not name_stripped:
+    # --- 3. Non-product line items (collapse's own rule) ---
+    non_product = 0
+    for row in db_manager.fetchall(
+        "SELECT id, name, total_price, enrichment_source FROM fact_items"
+    ):
+        if row["enrichment_source"] == "tip":
             continue
-        is_bad = False
-        for pat in non_product_patterns:
-            if pat.search(name_stripped):
-                is_bad = True
-                break
-        if not is_bad:
-            name_lower = name_stripped.lower()
-            if name_lower in total_line_names:
-                is_bad = True
-            else:
-                for kw in non_product_keywords:
-                    if kw in name_lower and (price is None or price <= 0):
-                        is_bad = True
-                        break
-        if is_bad:
-            non_product_ids.append(item_id)
+        if is_non_product_name(row["name"], row["total_price"]):
+            non_product += 1
+            items_to_delete.setdefault(row["id"], "non-product line")
             if not is_quiet():
-                console.print(f"  non-product: {name_stripped} ({price})")
+                console.print(f"  non-product: {row['name']} ({row['total_price']})")
 
-    if non_product_ids:
-        console.print(f"\n[yellow]Non-product items:[/yellow] {len(non_product_ids)}")
-        items_to_delete.extend(non_product_ids)
+    if non_product:
+        console.print(f"\n[yellow]Non-product items:[/yellow] {non_product}")
     else:
         console.print("[green]No non-product items found.[/green]")
 
@@ -441,9 +407,27 @@ def db_cleanup_duplicates(dry_run: bool) -> None:
         )
         return
 
-    # Apply deletions
+    # Apply deletions: logged, and flagged in the YAML so they stay deleted
     if items_to_delete:
-        deleted = v2_store.delete_fact_items(db_manager, items_to_delete)
+        by_reason: dict[str, list[str]] = {}
+        for item_id, reason in items_to_delete.items():
+            by_reason.setdefault(reason, []).append(item_id)
+        deleted = 0
+        for reason, ids in by_reason.items():
+            # A cross-document duplicate is dropped by collapse itself; flagging
+            # it would flag the copy that stays too (same name and total).
+            report = delete_items_recorded(
+                db_manager,
+                ids,
+                reason=f"cleanup-duplicates: {reason}",
+                flag_yaml=reason != _DUPLICATE_REASON,
+            )
+            deleted += report.deleted
+            for item_id, why in report.yaml_skipped:
+                console.print(
+                    f"[yellow]YAML line of {item_id[:8]}.. not flagged ({why}); "
+                    "a re-ingest of its document would restore it.[/yellow]"
+                )
         console.print(f"[green]Deleted {deleted} fact items.[/green]")
 
     # Apply vendor fixes
@@ -454,6 +438,49 @@ def db_cleanup_duplicates(dry_run: bool) -> None:
         console.print(f"[green]Fixed vendor: {old_vendor} -> {new_vendor}[/green]")
 
     console.print("[bold green]Cleanup complete.[/bold green]")
+
+
+_DUPLICATE_REASON = "duplicate from another document"
+
+
+def _cross_document_duplicates(
+    db_manager: DatabaseManager,
+) -> list[tuple[str, str, str, object]]:
+    """Fact items that repeat a line of another document of the same fact.
+
+    Mirrors ``clouds.collapse._deduplicate_items``: for one (name, total) the
+    true count is the largest number of copies any single document carries, and
+    only copies beyond it are duplicates. Several copies inside one document are
+    real repeat purchases ("four Activia lines are four purchases"). Returns
+    (item id, fact id, name, price) of the copies to drop, confirmed ones last.
+    """
+    rows = db_manager.fetchall(
+        "SELECT fi.id, fi.fact_id, fi.name, fi.total_price, fi.enrichment_source, "
+        "       a.document_id AS document_id "
+        "FROM fact_items fi JOIN atoms a ON a.id = fi.atom_id "
+        "WHERE fi.name IS NOT NULL AND fi.total_price IS NOT NULL "
+        "ORDER BY fi.fact_id, fi.id"
+    )
+    groups: dict[tuple[str, str, object], list[Any]] = {}
+    for row in rows:
+        key = (row["fact_id"], row["name"].strip().lower(), row["total_price"])
+        groups.setdefault(key, []).append(row)
+    drops: list[tuple[str, str, str, object]] = []
+    for (fact_id, _name, price), members in groups.items():
+        per_doc: dict[str, int] = {}
+        for m in members:
+            per_doc[m["document_id"]] = per_doc.get(m["document_id"], 0) + 1
+        if len(per_doc) < 2:
+            continue
+        excess = len(members) - max(per_doc.values())
+        # Keep confirmed copies and earlier ids; drop the rest.
+        keep_order = sorted(
+            members,
+            key=lambda m: (m["enrichment_source"] != "user_confirmed", m["id"]),
+        )
+        for m in keep_order[len(members) - excess :]:
+            drops.append((m["id"], fact_id, m["name"], price))
+    return drops
 
 
 def _guess_vendor_for_barcode_fact(db_manager: DatabaseManager, fact_id: str) -> str:
@@ -772,6 +799,89 @@ def maintain_fill_categories() -> None:
         console.print("[dim]No category gaps to fill.[/dim]")
 
 
+@maintain.command("trip-context")
+@click.option("-n", "--dry-run", is_flag=True, help="Preview changes without applying")
+def maintain_trip_context(dry_run: bool) -> None:
+    """Re-apply trip context to documents with a weak or missing country."""
+    from alibi.services.maintenance import reapply_trip_context
+
+    db_manager = get_db()
+
+    if not db_manager.is_initialized():
+        console.print("[yellow]Database not initialized.[/yellow]")
+        return
+
+    report_result = reapply_trip_context(db_manager, dry_run=dry_run)
+    verb = "Would update" if dry_run else "Updated"
+
+    for change in report_result.changes:
+        if not change.changed:
+            continue  # basis-only confirmation, counted below
+        console.print(
+            f"  {change.file_name}: {change.country_before or '-'} -> "
+            f"{change.country_after} ({change.currency_before or '-'} -> "
+            f"{change.currency_after or '-'})"
+        )
+    for skip in report_result.skipped:
+        console.print(f"  [yellow]Skipped {skip.file_name}: {skip.reason}[/yellow]")
+    summary = (
+        f"{verb} {report_result.updated} of {report_result.examined} "
+        "documents with a weak or missing country"
+    )
+    if report_result.confirmed:
+        summary += (
+            f"; {report_result.confirmed} confirmed (country and currency "
+            "unchanged, basis set to trip)"
+        )
+    if report_result.skipped:
+        summary += f"; {len(report_result.skipped)} skipped"
+    console.print(f"[green]{summary}.[/green]")
+
+
+@maintain.command("jurisdiction")
+@click.option("-n", "--dry-run", is_flag=True, help="Preview changes without applying")
+def maintain_jurisdiction(dry_run: bool) -> None:
+    """Re-derive the country of documents stored before country_basis existed.
+
+    Run before `lt maintain trip-context`. Documents with a basis are never
+    touched; a pending .alibi.yaml edit or a missing YAML skips the document.
+    A country set by hand before country_basis existed looks the same as a
+    model-written one, so run with --dry-run first and review the changes.
+    """
+    from alibi.services.maintenance import rederive_legacy_jurisdiction
+
+    db_manager = get_db()
+
+    if not db_manager.is_initialized():
+        console.print("[yellow]Database not initialized.[/yellow]")
+        return
+
+    report_result = rederive_legacy_jurisdiction(db_manager, dry_run=dry_run)
+    verb = "Would update" if dry_run else "Updated"
+
+    for change in report_result.changes:
+        if not change.changed:
+            continue  # basis-only stamp, counted below
+        # Legacy currencies can hold a stored newline: print them on one line.
+        cur_before = " ".join(str(change.currency_before or "").split()) or "-"
+        cur_after = " ".join(str(change.currency_after or "").split()) or "-"
+        console.print(
+            f"  {change.file_name}: {change.country_before or '-'} -> "
+            f"{change.country_after or '-'} ({cur_before} -> {cur_after})"
+        )
+    for skip in report_result.skipped:
+        console.print(f"  [yellow]Skipped {skip.file_name}: {skip.reason}[/yellow]")
+    summary = (
+        f"{verb} {report_result.updated} of {report_result.examined} "
+        "documents without a country basis"
+    )
+    if report_result.confirmed:
+        summary += f"; {report_result.confirmed} got a basis (country unchanged)"
+    if report_result.skipped:
+        summary += f"; {len(report_result.skipped)} skipped"
+    console.print(f"[green]{summary}.[/green]")
+
+
 # ---------------------------------------------------------------------------
 # schedule group
 # ---------------------------------------------------------------------------
@@ -886,4 +996,32 @@ def schedule_run_now(limit: int) -> None:
     console.print(
         f"\n[green]Total: {result.total_enriched} items "
         f"in {result.duration_seconds:.1f}s[/green]"
+    )
+
+
+@maintain.command("geocode-locations")
+@click.option("--dry-run", "-n", is_flag=True, help="Count only; call nothing")
+def maintain_geocode_locations(dry_run: bool) -> None:
+    """Add coordinates to stored map links that name a place but have none.
+
+    Needs ALIBI_GEOCODE_ENABLED=true and ALIBI_MAPS_API_KEY (see
+    alibi/utils/geocode.py); the place name and address go to Google.
+    """
+    from alibi.services.correction import fill_missing_location_coordinates
+
+    db_manager = get_db()
+    if not db_manager.is_initialized():
+        console.print("[yellow]Database not initialized.[/yellow]")
+        return
+    cfg = get_config()
+    if not dry_run and not (cfg.geocode_enabled and cfg.maps_api_key):
+        console.print(
+            "[red]Geocoding is off: set ALIBI_GEOCODE_ENABLED=true and "
+            "ALIBI_MAPS_API_KEY.[/red]"
+        )
+        return
+    counts = fill_missing_location_coordinates(db_manager, dry_run=dry_run)
+    console.print(
+        f"Locations without coordinates: {counts['missing']}; "
+        f"filled {counts['filled']}, not found {counts['not_found']}"
     )

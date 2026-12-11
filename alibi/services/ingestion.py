@@ -9,6 +9,7 @@ available on disk regardless of the caller.
 """
 
 import logging
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -102,7 +103,9 @@ def persist_upload_group(
     return saved
 
 
-def _finalize_ingestion(db: DatabaseManager, result: ProcessingResult) -> None:
+def _finalize_ingestion(
+    db: DatabaseManager, result: ProcessingResult, reconcile: bool = True
+) -> None:
     """Make a freshly-created fact analytics-ready in the ingesting process.
 
     In the default deployment the API server (``lt serve``) is the only
@@ -127,6 +130,9 @@ def _finalize_ingestion(db: DatabaseManager, result: ProcessingResult) -> None:
 
     Every step is best-effort and idempotent: a failure in one is logged and
     never blocks ingestion, event emission, or the remaining steps.
+
+    A re-ingest from an edited .alibi.yaml passes ``reconcile=False``: the YAML
+    is the source of truth there, so its line totals are not rewritten.
     """
     if not result.success or result.is_duplicate or not result.document_id:
         return
@@ -137,15 +143,16 @@ def _finalize_ingestion(db: DatabaseManager, result: ProcessingResult) -> None:
     short = document_id[:8]
 
     # 1. Reconcile line totals to the printed total (may re-collapse the cloud).
-    try:
-        from alibi.services.reconcile import reconcile_fact
+    if reconcile:
+        try:
+            from alibi.services.reconcile import reconcile_fact
 
-        for fact in v2_store.get_facts_for_document(db, document_id):
-            fact_id = fact.get("id")
-            if fact_id:
-                reconcile_fact(db, fact_id, apply=True)
-    except Exception:
-        logger.exception("Finalize: price reconciliation failed for %s", short)
+            for fact in v2_store.get_facts_for_document(db, document_id):
+                fact_id = fact.get("id")
+                if fact_id:
+                    reconcile_fact(db, fact_id, apply=True)
+        except Exception:
+            logger.exception("Finalize: price reconciliation failed for %s", short)
 
     # 2. Stamp EUR rate on the (possibly re-collapsed) facts.
     try:
@@ -200,6 +207,44 @@ def _finalize_ingestion(db: DatabaseManager, result: ProcessingResult) -> None:
         logger.exception("Finalize: item_stars refresh failed for %s", short)
 
 
+# One trip-context pass at a time in this process: concurrent uploads would
+# otherwise read and rewrite the same .alibi.yaml files side by side.
+_TRIP_LOCK = threading.Lock()
+
+
+def refresh_trip_context(
+    db: DatabaseManager, results: Sequence[ProcessingResult]
+) -> None:
+    """Re-apply trip context once after new documents were stored.
+
+    Each document gets its trip country at ingestion from the facts stored so
+    far, so a document uploaded before its neighbours keeps a weak guess. The
+    whole-database pass (``lt maintain trip-context``) fixes those once the
+    neighbours exist. Runs only when at least one result stored a new
+    document; advisory, so a failure is logged and never fails the upload.
+    """
+    if not any(r.success and not r.is_duplicate and r.document_id for r in results):
+        return
+    from alibi.services import maintenance
+
+    try:
+        with _TRIP_LOCK:
+            report = maintenance.reapply_trip_context(db)
+    except Exception:
+        logger.exception("Trip context pass failed after upload")
+        return
+    if report.updated:
+        logger.info(
+            "Trip context: %d document(s) changed country or currency",
+            report.updated,
+        )
+    if report.skipped:
+        logger.info(
+            "Trip context: %d document(s) skipped; see `lt maintain trip-context -n`",
+            len(report.skipped),
+        )
+
+
 def _emit_ingestion_events(result: ProcessingResult) -> None:
     """Emit events for a successful processing result."""
     if not result.success:
@@ -231,6 +276,7 @@ def process_file(
     db: DatabaseManager,
     path: Path | str,
     folder_context: FolderContext | None = None,
+    trip_context: bool = True,
 ) -> ProcessingResult:
     """Process a single document file.
 
@@ -239,6 +285,9 @@ def process_file(
         path: Path to the document. Strings are converted to Path.
         folder_context: Optional folder routing context supplying document
             type, country, and vendor hint derived from the inbox layout.
+        trip_context: Run the trip-context pass after storing (see
+            :func:`refresh_trip_context`). Batch callers pass False and run
+            the pass once after the batch.
 
     Returns:
         ProcessingResult with outcome, document ID, and extracted data.
@@ -249,6 +298,8 @@ def process_file(
     )
     _finalize_ingestion(db, result)
     _emit_ingestion_events(result)
+    if trip_context:
+        refresh_trip_context(db, [result])
     return result
 
 
@@ -281,6 +332,7 @@ def process_batch(
     for result in results:
         _finalize_ingestion(db, result)
         _emit_ingestion_events(result)
+    refresh_trip_context(db, results)
     return results
 
 
@@ -288,6 +340,7 @@ def process_document_group(
     db: DatabaseManager,
     paths: Sequence[Path | str],
     folder_context: FolderContext | None = None,
+    trip_context: bool = True,
 ) -> ProcessingResult:
     """Process multiple files as pages of a single document.
 
@@ -301,6 +354,8 @@ def process_document_group(
             Path. The list must be non-empty.
         folder_context: Optional folder routing context. The folder_path
             passed to the pipeline is the parent of the first page.
+        trip_context: Run the trip-context pass after storing (see
+            :func:`refresh_trip_context`).
 
     Returns:
         Single ProcessingResult representing the grouped document.
@@ -317,21 +372,24 @@ def process_document_group(
     )
     _finalize_ingestion(db, result)
     _emit_ingestion_events(result)
+    if trip_context:
+        refresh_trip_context(db, [result])
     return result
 
 
 def patch_yaml_field(
-    source_path: Path,
+    yaml_path: Path,
     field: str,
     value: Any,
 ) -> bool:
-    """Patch a single field in a .alibi.yaml file.
+    """Patch a single top-level field in a .alibi.yaml file.
 
-    Finds the YAML sidecar for source_path, reads it, updates the field,
-    and writes it back. Does NOT reingest - use reingest_from_yaml after.
+    Reads the YAML, updates the field and writes it back. Does NOT reingest -
+    use reingest_from_yaml after. Find a document's YAML with
+    ``find_document_yaml``.
 
     Args:
-        source_path: Path to the source document (or group folder).
+        yaml_path: Path to the .alibi.yaml file.
         field: Top-level YAML field name to update.
         value: New value for the field.
 
@@ -340,12 +398,8 @@ def patch_yaml_field(
     """
     import yaml as _yaml
 
-    from alibi.extraction.yaml_cache import get_yaml_path
-
-    is_group = source_path.is_dir()
-    yaml_path = get_yaml_path(source_path, is_group=is_group)
-    if not yaml_path.exists():
-        logger.warning("patch_yaml_field: no YAML found for %s", source_path)
+    if not yaml_path.is_file():
+        logger.warning("patch_yaml_field: no YAML at %s", yaml_path)
         return False
 
     try:
@@ -404,6 +458,13 @@ def reingest_from_yaml(
     result = ProcessingPipeline(db).ingest_from_yaml(
         db, Path(source_path), is_group=is_group
     )
+    if result.relocated:
+        # A moved file: the document's path was updated in place, its facts
+        # are the ones that were already finalized, and nothing was corrected.
+        return result
+    # The re-ingest makes a new fact: rate, categories and the analytics mirror
+    # are made again (the edited YAML's line totals stay as written).
+    _finalize_ingestion(db, result, reconcile=False)
     if result.success and not result.is_duplicate:
         event_bus.emit(
             EventType.CORRECTION_APPLIED,
@@ -416,6 +477,74 @@ def reingest_from_yaml(
     return result
 
 
+def _document_at(db: DatabaseManager, source: Path) -> dict[str, Any] | None:
+    """The document stored for this path (resolved first, then as given)."""
+    from alibi.db import v2_store
+
+    return v2_store.get_document_by_path(
+        db, str(source.resolve())
+    ) or v2_store.get_document_by_path(db, str(source))
+
+
+def _own_yaml(doc: dict[str, Any], source: Path, is_group: bool) -> Path | None:
+    """The YAML of a stored document: its recorded ``yaml_path``, else the
+    default stem path, else a store-wide search, each checked to belong to it."""
+    from alibi.extraction.yaml_cache import (
+        find_yaml_in_store,
+        get_yaml_path,
+        read_yaml_meta,
+        yaml_belongs_to,
+    )
+
+    stored_path = doc.get("yaml_path")
+
+    def own(path: Path) -> bool:
+        # A stem path may hold another document's YAML (same file name). An
+        # unreadable YAML at the recorded path counts as ours (and changed),
+        # so a broken edit surfaces as a re-ingest error instead of silence.
+        meta = read_yaml_meta(path)
+        if meta is None:
+            return path == Path(stored_path or "")
+        return yaml_belongs_to(meta, source, doc.get("file_hash")) is not False
+
+    default = get_yaml_path(source, is_group)
+    if stored_path and Path(stored_path).exists() and own(Path(stored_path)):
+        return Path(stored_path)
+    if default.exists() and own(default):
+        return default
+    return find_yaml_in_store(
+        source, is_group=is_group, user_id=None, file_hash=doc.get("file_hash")
+    )
+
+
+def find_document_yaml(
+    db: DatabaseManager,
+    source_path: Path | str,
+    is_group: bool = False,
+) -> Path | None:
+    """The .alibi.yaml of the document at ``source_path``, or None.
+
+    For a stored document this is the YAML ``check_yaml_changed`` compares:
+    the recorded ``yaml_path`` when it belongs to the document, else the store
+    is searched by stem and file hash. YAMLs sit under user and document-type
+    folders, so the default ``system/unsorted`` path alone misses them.
+
+    Without a DB record the store is searched by stem, keeping only a YAML
+    that records this file's hash or path (or the sole unverifiable one).
+    """
+    from alibi.extraction.yaml_cache import find_yaml_in_store
+    from alibi.matching.duplicates import compute_file_hash
+
+    source = Path(source_path)
+    doc = _document_at(db, source)
+    if doc is not None:
+        return _own_yaml(doc, source, is_group)
+    file_hash = compute_file_hash(source) if not is_group and source.is_file() else None
+    return find_yaml_in_store(
+        source, is_group=is_group, user_id=None, file_hash=file_hash
+    )
+
+
 def check_yaml_changed(
     db: DatabaseManager,
     source_path: Path | str,
@@ -423,7 +552,10 @@ def check_yaml_changed(
 ) -> bool:
     """Check whether the .alibi.yaml has changed since last ingestion.
 
-    Compares stored yaml_hash in the DB against the current file hash.
+    Compares stored yaml_hash in the DB against the current file hash. The
+    YAML is the one recorded on the document (``yaml_path``), which sits under
+    the owner's user and document-type folders; without a recorded path the
+    store is searched by stem, as ``reingest_from_yaml`` does.
 
     Args:
         db: Database manager.
@@ -433,23 +565,61 @@ def check_yaml_changed(
     Returns:
         True if the YAML has changed (or no stored hash exists), False if identical.
     """
-    from alibi.extraction.yaml_cache import compute_yaml_hash
+    import hashlib
 
-    current_hash = compute_yaml_hash(Path(source_path), is_group)
-    if current_hash is None:
+    from alibi.extraction.yaml_cache import get_yaml_path
+
+    source = Path(source_path)
+    doc = _document_at(db, source)
+    if doc is None:
+        # No DB record: a YAML at the default location is a new document. One
+        # elsewhere in the store is left from a deleted or moved document, and
+        # re-ingesting it would bring back or overwrite that document.
+        return get_yaml_path(source, is_group).exists()
+
+    yaml_path = _own_yaml(doc, source, is_group)
+    if yaml_path is None:
         return False  # No YAML file at all
 
+    try:
+        current_hash = hashlib.sha256(yaml_path.read_bytes()).hexdigest()
+    except OSError as e:
+        logger.warning(f"Failed to hash YAML {yaml_path}: {e}")
+        return False
+    return doc.get("yaml_hash") != current_hash
+
+
+def source_for_yaml(db: DatabaseManager, yaml_path: Path) -> tuple[Path, bool] | None:
+    """The source document a YAML belongs to, as ``(source_path, is_group)``.
+
+    Reads ``_meta.source_path``. When no document has that path (the original
+    moved after extraction), the document with the YAML's ``_meta.file_hash``
+    is used instead.
+    """
     from alibi.db import v2_store
+    from alibi.extraction.yaml_cache import read_yaml_meta, resolve_source_from_yaml
 
-    doc = v2_store.get_document_by_path(db, str(Path(source_path).resolve()))
-    if doc is None:
-        # Try by file_path as stored (may not be resolved)
-        doc = v2_store.get_document_by_path(db, str(source_path))
-    if doc is None:
-        return True  # No DB record — treat as new
-
-    stored_hash = doc.get("yaml_hash")
-    return stored_hash != current_hash
+    resolved = resolve_source_from_yaml(yaml_path)
+    if resolved is None:
+        return None
+    source_path, is_group = resolved
+    if v2_store.get_document_by_path(
+        db, str(source_path.resolve())
+    ) or v2_store.get_document_by_path(db, str(source_path)):
+        return resolved
+    file_hash = (read_yaml_meta(yaml_path) or {}).get("file_hash")
+    if not file_hash:
+        return resolved
+    # Several documents can share a hash (a duplicate photo stored twice):
+    # prefer the one that records this YAML.
+    rows = db.fetchall(
+        "SELECT file_path, yaml_path FROM documents WHERE file_hash = ?",
+        (file_hash,),
+    )
+    if not rows:
+        return resolved
+    own = [r for r in rows if r["yaml_path"] and Path(r["yaml_path"]) == yaml_path]
+    return Path((own or rows)[0]["file_path"]), is_group
 
 
 def scan_yaml_corrections(
@@ -463,18 +633,19 @@ def scan_yaml_corrections(
     Returns:
         List of source paths whose YAMLs have changed.
     """
-    from alibi.extraction.yaml_cache import (
-        scan_yaml_store,
-        resolve_source_from_yaml,
-    )
+    from alibi.extraction.yaml_cache import scan_yaml_store
 
     changed: list[Path] = []
+    seen: set[Path] = set()
 
     for yaml_path in scan_yaml_store():
-        resolved = resolve_source_from_yaml(yaml_path)
+        resolved = source_for_yaml(db, yaml_path)
         if resolved is None:
             continue
         source_path, is_group = resolved
+        if source_path in seen:
+            continue  # several YAML copies of one document
+        seen.add(source_path)
         if check_yaml_changed(db, source_path, is_group):
             changed.append(source_path)
 
@@ -540,6 +711,7 @@ def process_bytes(
     data: bytes,
     filename: str,
     folder_context: FolderContext | None = None,
+    trip_context: bool = True,
 ) -> ProcessingResult:
     """Process a document supplied as raw bytes.
 
@@ -551,6 +723,7 @@ def process_bytes(
         data: Raw document bytes.
         filename: Original filename, used to derive the file extension.
         folder_context: Optional folder routing context.
+        trip_context: Run the trip-context pass after storing.
 
     Returns:
         ProcessingResult with outcome. The file_path in the result points
@@ -558,4 +731,6 @@ def process_bytes(
     """
     saved_path = persist_upload(data, filename, folder_context)
     logger.debug("process_bytes: persisted %d bytes to %s", len(data), saved_path)
-    return process_file(db, saved_path, folder_context=folder_context)
+    return process_file(
+        db, saved_path, folder_context=folder_context, trip_context=trip_context
+    )

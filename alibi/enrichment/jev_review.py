@@ -137,7 +137,7 @@ def candidate_groups(db: DatabaseManager, limit: int, marker: str) -> list[Revie
         .execute(
             "SELECT fi.id, fi.name, fi.name_normalized, fi.comparable_name, "  # nosec B608
             "       fi.brand, fi.category_path, f.vendor "
-            "FROM fact_items fi JOIN facts f ON f.id = fi.fact_id "
+            "FROM reliable_fact_items fi JOIN facts f ON f.id = fi.fact_id "
             "WHERE fi.category_path IS NOT NULL AND fi.category_path != '' "
             f"  AND COALESCE(fi.enrichment_source, '') NOT IN ({skip}) "
             f"  AND COALESCE(fi.{_MARKER_COLUMN}, '') != ? "

@@ -61,7 +61,7 @@ Files (in the repo):
 | Path | Purpose |
 |------|---------|
 | `scripts/datasette_snapshot.sh` | Produce a WAL-safe snapshot → `data/explore/alibi-explore.db` |
-| `scripts/run-datasette.sh` | Launch Datasette (`uv tool run`, `--immutable`, 127.0.0.1:8001) |
+| `scripts/run-datasette.sh` | Launch Datasette (a uv tool, installed on first start; not `uv tool run`, which holds uv's cache lock; `--immutable`, 127.0.0.1:8001) |
 | `scripts/datasette_refresh.sh` | Re-snapshot + reload the service (used by the timer) |
 | `datasette/metadata.yaml` | Titles, table descriptions, canned queries |
 

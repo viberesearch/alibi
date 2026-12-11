@@ -310,7 +310,7 @@ def enrich_pending_units(
     """
     rows = db.fetchall(
         "SELECT fi.id, fi.name, fi.brand, fi.quantity, fi.total_price, f.vendor "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE fi.unit_quantity IS NULL AND fi.unit_enriched IS NULL "
         "AND fi.name IS NOT NULL AND fi.name != '' "

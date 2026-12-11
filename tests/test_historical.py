@@ -36,7 +36,6 @@ from alibi.extraction.historical import (
     HistoricalResult,
     _best_product_match,
     apply_historical_corrections,
-    backfill_vendor_key,
     check_product_names,
     check_vendor_details,
     check_vendor_identity,
@@ -336,7 +335,7 @@ class TestV2StoreHistoricalQueries:
             ],
         )
 
-        products = v2_store.get_known_product_names_for_vendor(db, "Fresko")
+        products = v2_store.get_known_product_names_for_vendor(db, "Fresko Store")
         assert len(products) == 2
         names_lower = [p.lower() for p in products]
         assert "milk 1l" in names_lower
@@ -347,9 +346,18 @@ class TestV2StoreHistoricalQueries:
         _seed_vendor(db, "Fresko Store", registration="CY12345678X")
         _seed_vendor(db, "Other Shop")
 
-        matches = v2_store.find_matching_fact_vendors(db, "fresko")
-        assert len(matches) == 1
-        assert matches[0] == "Fresko Store"
+        # The same name after case and legal-suffix normalization
+        matches = v2_store.find_matching_fact_vendors(db, "FRESKO STORE Ltd")
+        assert matches == ["Fresko Store"]
+
+    def test_find_matching_fact_vendors_is_not_substring(
+        self, db: DatabaseManager
+    ) -> None:
+        _seed_vendor(db, "JIMMYS SUPERMARKET")
+        _seed_vendor(db, "Fresko Store")
+
+        assert v2_store.find_matching_fact_vendors(db, "MM") == []
+        assert v2_store.find_matching_fact_vendors(db, "Fresko") == []
 
     def test_get_vendor_details_history(self, db: DatabaseManager) -> None:
         _seed_vendor(
@@ -367,9 +375,31 @@ class TestV2StoreHistoricalQueries:
             phone="+357-123-456",
         )
 
-        history = v2_store.get_vendor_details_history(db, "Fresko")
+        history = v2_store.get_vendor_details_history(db, "Fresko Store")
         assert "+357-123-456" in history["phone"]
         assert "www.fresko.cy" in history["website"]
+
+    def test_vendor_details_history_never_crosses_vendors(
+        self, db: DatabaseManager
+    ) -> None:
+        """A vendor named MM takes nothing from JIMMYS SUPERMARKET."""
+        _seed_vendor(db, "JIMMYS SUPERMARKET", phone="25000001")
+        _seed_vendor(db, "MM")
+
+        assert v2_store.get_vendor_details_history(db, "MM")["phone"] == []
+        assert v2_store.get_known_product_names_for_vendor(db, "MM") == []
+
+    def test_registered_vendor_history_is_its_keys_only(
+        self, db: DatabaseManager
+    ) -> None:
+        """Same name, another registration: another company."""
+        _seed_vendor(db, "LIDL", registration="CY11111111A", phone="25111111")
+        _seed_vendor(db, "LIDL", registration="CY22222222B", phone="25222222")
+
+        history = v2_store.get_vendor_details_history(
+            db, "LIDL", [make_vendor_key("CY11111111A", None) or ""]
+        )
+        assert history["phone"] == ["25111111"]
 
 
 # ---------------------------------------------------------------------------
@@ -426,7 +456,7 @@ class TestCheckVendorIdentity:
         _seed_vendor(db, "Fresko Store")
 
         extracted: dict[str, Any] = {
-            "vendor": "Fresko",
+            "vendor": "FRESKO STORE Ltd",
         }
 
         result = check_vendor_identity(db, extracted)
@@ -477,27 +507,28 @@ class TestCheckVendorIdentity:
 
 class TestCheckProductNames:
     def test_corrects_ocr_errors_in_product_names(self, db: DatabaseManager) -> None:
-        _seed_vendor(
-            db,
-            "Fresko Store",
-            items=[
-                {"name": "Milk Full Fat 1L", "quantity": 1, "total_price": 2.0},
-                {"name": "Sourdough Bread 500g", "quantity": 1, "total_price": 3.0},
-            ],
-        )
+        for _ in range(2):
+            _seed_vendor(
+                db,
+                "Fresko Store",
+                items=[
+                    {"name": "Milk Full Fat 1L", "quantity": 1, "total_price": 2.0},
+                    {"name": "Sourdough Bread 500g", "quantity": 1, "total_price": 3.0},
+                ],
+            )
 
         extracted: dict[str, Any] = {
             "vendor": "Fresko Store",
             "line_items": [
-                {"name": "Mi1k Full Fat 1L", "total_price": 2.0},  # OCR: 1 vs l
-                {"name": "Sourdough Bread 500g", "total_price": 3.0},  # Correct
+                {"name": "Milk Full Fat 1L", "total_price": 2.0},  # Correct
+                {"name": "Sourdouqh Bread 500g", "total_price": 3.0},  # OCR: g vs q
             ],
         }
 
         corrections = check_product_names(db, extracted, "Fresko Store")
         # First item should be corrected, second is already correct
         corrected_names = [c.suggested for c in corrections]
-        assert "milk full fat 1l" in corrected_names
+        assert corrected_names == ["sourdough bread 500g"]
 
     def test_no_corrections_when_exact_match(self, db: DatabaseManager) -> None:
         _seed_vendor(
@@ -511,7 +542,7 @@ class TestCheckProductNames:
         }
 
         # Exact match (case-insensitive) via name_normalized
-        corrections = check_product_names(db, extracted, "Fresko")
+        corrections = check_product_names(db, extracted, "Fresko Store")
         # "Milk 1L" vs "milk 1l" in name_normalized — exact lowercase match
         assert len(corrections) == 0
 
@@ -570,7 +601,8 @@ class TestCheckVendorDetails:
         extracted: dict[str, Any] = {"vendor": "Fresko Store"}
 
         corrections = check_vendor_details(db, extracted, "Fresko Store")
-        regs = [c for c in corrections if c.field == "vendor_vat"]
+        assert not [c for c in corrections if c.field == "vendor_vat"]
+        regs = [c for c in corrections if c.field == "vendor_vat_inferred"]
         assert len(regs) == 1
         assert regs[0].suggested == "CY12345678X"
 
@@ -609,8 +641,9 @@ class TestApplyHistoricalCorrections:
         assert extracted["vendor"] == "Fresko Store"
         assert result.vendor_identified is True
 
-        # Phone should be enriched
-        assert extracted.get("vendor_phone") == "+357-123-456"
+        # The phone is known from history, but not printed: it is kept apart
+        assert "vendor_phone" not in extracted
+        assert extracted["_enriched"]["vendor_phone"] == "+357-123-456"
 
         # At least some corrections were applied
         assert result.applied_count > 0
@@ -637,14 +670,15 @@ class TestApplyHistoricalCorrections:
         )
 
         extracted: dict[str, Any] = {
-            "vendor": "Fresko",
+            "vendor": "FRESKO STORE Ltd",
             "line_items": [{"name": "Mi1k 1L"}],
         }
 
         result = apply_historical_corrections(db, extracted)
-        # Should find vendor via name match and enrich phone
+        # Found by the same name; the phone is only noted, not copied
         assert result.vendor_identified is True
-        assert extracted.get("vendor_phone") == "+357-123-456"
+        assert "vendor_phone" not in extracted
+        assert extracted["_enriched"]["vendor_phone"] == "+357-123-456"
 
     def test_modifies_extraction_in_place(self, db: DatabaseManager) -> None:
         _seed_vendor(db, "Fresko Store", registration="CY12345678X")
@@ -704,8 +738,8 @@ class TestApplyHistoricalCorrections:
         assert extracted["line_items"][0]["name"] == "Finik with butter"
         assert result.products_matched == 0
         assert not any(c.field.startswith("line_items") for c in result.corrections)
-        # Vendor detail enrichment is unaffected by the flag
-        assert extracted.get("vendor_phone") == "+357-123-456"
+        # Vendor detail lookup is unaffected by the flag
+        assert extracted["_enriched"]["vendor_phone"] == "+357-123-456"
 
     def test_default_still_rewrites_from_history(self, db: DatabaseManager) -> None:
         """Without the flag the historical consistency pass still applies."""
@@ -767,89 +801,294 @@ class TestVendorKeyStorage:
 
 
 # ---------------------------------------------------------------------------
-# vendor_key backfill
+# A name never copies a registration onto facts
 # ---------------------------------------------------------------------------
 
 
-class TestVendorKeyBackfill:
-    def test_backfill_updates_noid_to_registration(self, db: DatabaseManager) -> None:
-        """Seed 3 facts with noid_ key, then backfill with registration."""
-        # Seed without registration (gets noid_ key)
+class TestNameNeverCopiesRegistration:
+    def test_registered_document_leaves_name_only_facts_alone(
+        self, db: DatabaseManager
+    ) -> None:
+        """Facts named like the document keep their name-hash key."""
         ids1 = _seed_vendor(db, "Fresko Store")
         ids2 = _seed_vendor(db, "Fresko Store", amount=Decimal("35.00"))
-        ids3 = _seed_vendor(db, "Fresko Store", amount=Decimal("28.75"))
-
-        # Verify all have noid_ keys
         old_key = make_vendor_key(None, "Fresko Store")
-        assert old_key is not None
-        for fid in [ids1["fact_id"], ids2["fact_id"], ids3["fact_id"]]:
-            fact = v2_store.get_fact_by_id(db, fid)
-            assert fact is not None
-            assert fact["vendor_key"] == old_key
 
-        # Backfill with registration
-        count = backfill_vendor_key(db, "CY12345678X", "Fresko Store")
-        assert count == 3
-
-        # Verify all now have registration-based key
-        for fid in [ids1["fact_id"], ids2["fact_id"], ids3["fact_id"]]:
-            fact = v2_store.get_fact_by_id(db, fid)
-            assert fact is not None
-            assert fact["vendor_key"] == "CY12345678X"
-
-    def test_backfill_does_not_affect_other_vendors(self, db: DatabaseManager) -> None:
-        _seed_vendor(db, "Fresko Store")
-        _seed_vendor(db, "Other Shop")
-
-        other_fact = v2_store.get_fact_by_id(
-            db,
-            _seed_vendor(db, "Other Shop")["fact_id"],
-        )
-        assert other_fact is not None
-        other_key_before = other_fact["vendor_key"]
-
-        backfill_vendor_key(db, "CY12345678X", "Fresko Store")
-
-        # Other Shop should be unchanged
-        other_facts = v2_store.get_facts_by_vendor_key(db, other_key_before)
-        assert len(other_facts) >= 1
-
-    def test_backfill_noop_when_already_has_registration(
-        self, db: DatabaseManager
-    ) -> None:
-        """If facts already have registration key, backfill does nothing."""
-        _seed_vendor(db, "Fresko Store", registration="CY12345678X")
-
-        # Trying to backfill with same registration — old_key != noid_, noop
-        count = backfill_vendor_key(db, "CY12345678X", "Fresko Store")
-        assert count == 0
-
-    def test_backfill_returns_zero_for_unknown_vendor(
-        self, db: DatabaseManager
-    ) -> None:
-        count = backfill_vendor_key(db, "CY12345678X", "Unknown Vendor")
-        assert count == 0
-
-    def test_backfill_via_apply_historical_corrections(
-        self, db: DatabaseManager
-    ) -> None:
-        """Integration: apply_historical_corrections triggers backfill."""
-        # Seed vendor without registration
-        ids = _seed_vendor(db, "Fresko Store")
-        old_key = make_vendor_key(None, "Fresko Store")
-        fact = v2_store.get_fact_by_id(db, ids["fact_id"])
-        assert fact is not None
-        assert fact["vendor_key"] == old_key
-
-        # New extraction has the registration
         extracted: dict[str, Any] = {
             "vendor": "Fresko Store",
             "vendor_vat": "CY12345678X",
         }
-
         apply_historical_corrections(db, extracted)
 
-        # Fact should now have registration-based key
+        for fid in (ids1["fact_id"], ids2["fact_id"]):
+            fact = v2_store.get_fact_by_id(db, fid)
+            assert fact is not None
+            assert fact["vendor_key"] == old_key
+        assert extracted["vendor_vat"] == "CY12345678X"
+
+    def test_second_company_with_the_same_name_stays_separate(
+        self, db: DatabaseManager
+    ) -> None:
+        ids = _seed_vendor(db, "Baloo")
+        old_key = make_vendor_key(None, "Baloo")
+
+        for registration in ("HE452255", "HE777777"):
+            apply_historical_corrections(
+                db, {"vendor": "Baloo", "vendor_vat": registration}
+            )
+
+        fact = v2_store.get_fact_by_id(db, ids["fact_id"])
+        assert fact is not None
+        assert fact["vendor_key"] == old_key
+
+    def test_registered_facts_keep_their_key(self, db: DatabaseManager) -> None:
+        ids = _seed_vendor(db, "Fresko Store", registration="CY12345678X")
+
+        apply_historical_corrections(
+            db, {"vendor": "Fresko Store", "vendor_vat": "CY12345678X"}
+        )
+
         fact = v2_store.get_fact_by_id(db, ids["fact_id"])
         assert fact is not None
         assert fact["vendor_key"] == "CY12345678X"
+
+
+# ---------------------------------------------------------------------------
+# Enrichment stays apart from what the document prints
+# ---------------------------------------------------------------------------
+
+
+class TestEnrichmentKeptApart:
+    def test_blank_phone_and_website_stay_blank(self, db: DatabaseManager) -> None:
+        _seed_vendor(
+            db,
+            "Fresko Store",
+            registration="CY12345678X",
+            phone="25111111",
+            website="www.fresko.cy",
+        )
+        extracted: dict[str, Any] = {
+            "vendor": "Fresko Store",
+            "vendor_vat": "CY12345678X",
+            "vendor_phone": "",
+        }
+
+        apply_historical_corrections(db, extracted)
+
+        assert not extracted.get("vendor_phone")
+        assert "vendor_website" not in extracted
+        assert extracted["_enriched"] == {
+            "vendor_phone": "25111111",
+            "vendor_website": "www.fresko.cy",
+        }
+
+    def test_email_in_history_is_not_suggested_as_website(
+        self, db: DatabaseManager
+    ) -> None:
+        _seed_vendor(db, "Pets", website="petgarden4@gmail.com")
+        corrections = check_vendor_details(db, {"vendor": "Pets"}, "Pets")
+        assert not [c for c in corrections if c.field == "vendor_website"]
+
+    def test_mm_takes_nothing_from_jimmys(self, db: DatabaseManager) -> None:
+        _seed_vendor(db, "JIMMYS SUPERMARKET", phone="25000001", website="jimmys.cy")
+        extracted: dict[str, Any] = {"vendor": "MM"}
+
+        result = apply_historical_corrections(db, extracted)
+
+        assert result.vendor_identified is False
+        assert extracted["vendor"] == "MM"
+        assert "_enriched" not in extracted
+
+    def test_same_registration_shares_details_across_names(
+        self, db: DatabaseManager
+    ) -> None:
+        _seed_vendor(db, "LIDL Cyprus", registration="CY30010823A", phone="25777777")
+        extracted: dict[str, Any] = {"vendor": "LIDL", "vendor_vat": "CY30010823A"}
+
+        apply_historical_corrections(db, extracted)
+
+        assert extracted["vendor"] == "LIDL Cyprus"
+        assert extracted["_enriched"]["vendor_phone"] == "25777777"
+
+
+# ---------------------------------------------------------------------------
+# Item respelling: vendor-scoped, one-word typo, never confirmed lines
+# ---------------------------------------------------------------------------
+
+
+def _seed_item_identity(db: DatabaseManager, name: str) -> None:
+    from alibi.identities import store
+
+    identity_id = store.create_identity(db, "item", name)
+    store.add_member(db, identity_id, "name", name)
+
+
+class TestItemRespelling:
+    def _nut_house(self, db: DatabaseManager) -> None:
+        names = ["ROASTED PLAIN CASHEW", "ROASTED PLAIN HAZELNUTS", "KERRYGOLD BUTTER"]
+        for _ in range(2):
+            _seed_vendor(
+                db,
+                "Nut House",
+                items=[{"name": n, "quantity": 1, "total_price": 5.0} for n in names],
+            )
+        for n in names:
+            _seed_item_identity(db, n)
+
+    def test_short_printed_names_survive(self, db: DatabaseManager) -> None:
+        self._nut_house(db)
+        extracted: dict[str, Any] = {
+            "vendor": "Nut House",
+            "line_items": [
+                {"name": "ROASTED PLAIN CASH", "total_price": 8.52},
+                {"name": "ROASTED PLAIN HAZE", "total_price": 9.48},
+                {"name": "ROASTED PLAIN ALMO", "total_price": 3.58},
+            ],
+        }
+
+        apply_historical_corrections(db, extracted)
+
+        assert [i["name"] for i in extracted["line_items"]] == [
+            "ROASTED PLAIN CASH",
+            "ROASTED PLAIN HAZE",
+            "ROASTED PLAIN ALMO",
+        ]
+
+    def test_real_typo_is_respelt_for_its_own_vendor(self, db: DatabaseManager) -> None:
+        self._nut_house(db)
+        extracted: dict[str, Any] = {
+            "vendor": "Nut House",
+            "line_items": [{"name": "KERFVGOLD BUTTER", "total_price": 2.0}],
+        }
+
+        apply_historical_corrections(db, extracted)
+
+        assert extracted["line_items"][0]["name"].upper() == "KERRYGOLD BUTTER"
+
+    def test_other_vendor_is_not_respelt(self, db: DatabaseManager) -> None:
+        self._nut_house(db)
+        _seed_vendor(db, "Bakery", items=[{"name": "RYE BREAD", "total_price": 2.0}])
+        extracted: dict[str, Any] = {
+            "vendor": "Bakery",
+            "line_items": [{"name": "KERFVGOLD BUTTER", "total_price": 2.0}],
+        }
+
+        apply_historical_corrections(db, extracted)
+
+        assert extracted["line_items"][0]["name"] == "KERFVGOLD BUTTER"
+
+    def test_confirmed_line_is_never_respelt(self, db: DatabaseManager) -> None:
+        self._nut_house(db)
+        extracted: dict[str, Any] = {
+            "vendor": "Nut House",
+            "line_items": [
+                {
+                    "name": "KERFVGOLD BUTTER",
+                    "total_price": 2.0,
+                    "confirmed": ["category_path"],
+                }
+            ],
+        }
+
+        apply_historical_corrections(db, extracted)
+
+        assert extracted["line_items"][0]["name"] == "KERFVGOLD BUTTER"
+
+    def test_check_product_names_needs_a_word_typo(self, db: DatabaseManager) -> None:
+        self._nut_house(db)
+        extracted: dict[str, Any] = {
+            "line_items": [
+                {"name": "ROASTED PLAIN HAZE"},
+                {"name": "KERRYGOLD BUTTAR"},
+            ]
+        }
+        corrections = check_product_names(db, extracted, "Nut House")
+        assert [(c.original, c.suggested) for c in corrections] == [
+            ("KERRYGOLD BUTTAR", "kerrygold butter")
+        ]
+
+
+# ---------------------------------------------------------------------------
+# A misread Cypriot registration one digit from a held one
+# ---------------------------------------------------------------------------
+
+
+class TestRegistrationLookalike:
+    def _held(self, db: DatabaseManager) -> None:
+        from alibi.identities.matching import ensure_vendor_identity
+
+        ensure_vendor_identity(
+            db,
+            vendor_name="E.K.S ADELFOI SAVVA LTD",
+            vendor_key="10154482N",
+            vat_number="10154482N",
+        )
+
+    def test_failing_number_next_to_a_held_one_is_flagged_not_rewritten(
+        self, db: DatabaseManager
+    ) -> None:
+        self._held(db)
+        extracted: dict[str, Any] = {
+            "vendor": "BLC ADEL FOISAVVA LTD",
+            "vendor_vat": "16154482N",
+        }
+
+        apply_historical_corrections(db, extracted)
+
+        assert extracted["_cv_needs_review"] is True
+        assert extracted["_registration_lookalike"] == "10154482N"
+        assert extracted["vendor_vat"] == "16154482N"
+
+    def test_repeat_of_a_misread_that_made_its_own_identity_is_flagged(
+        self, db: DatabaseManager
+    ) -> None:
+        from alibi.identities.matching import ensure_vendor_identity
+
+        self._held(db)
+        ensure_vendor_identity(
+            db,
+            vendor_name="BLC ADEL FOISAVVA",
+            vendor_key="16154482",
+            vat_number="16154482",
+        )
+        extracted: dict[str, Any] = {"vendor": "BCS ADELFOI", "vendor_vat": "16154482"}
+
+        apply_historical_corrections(db, extracted)
+
+        assert extracted["_registration_lookalike"] == "10154482N"
+        assert extracted["vendor_vat"] == "16154482"
+
+    def test_wrong_check_letter_on_held_digits_is_flagged(
+        self, db: DatabaseManager
+    ) -> None:
+        self._held(db)
+        extracted: dict[str, Any] = {"vendor": "SHOP", "vendor_vat": "10154482M"}
+
+        apply_historical_corrections(db, extracted)
+
+        assert extracted["_registration_lookalike"] == "10154482N"
+        assert extracted["_cv_needs_review"] is True
+
+    def test_valid_number_never_flagged(self, db: DatabaseManager) -> None:
+        self._held(db)
+        extracted: dict[str, Any] = {"vendor": "SHOP", "vendor_vat": "10431313S"}
+        apply_historical_corrections(db, extracted)
+        assert "_cv_needs_review" not in extracted
+
+    def test_candidate_not_held_is_not_flagged(self, db: DatabaseManager) -> None:
+        extracted: dict[str, Any] = {"vendor": "SHOP", "vendor_vat": "16154482N"}
+        apply_historical_corrections(db, extracted)
+        assert "_cv_needs_review" not in extracted
+
+    def test_two_held_candidates_are_ambiguous(self, db: DatabaseManager) -> None:
+        from alibi.identities.matching import (
+            ensure_vendor_identity,
+            find_registered_lookalike,
+        )
+        from alibi.normalizers.tax_ids import cy_registration_candidates
+
+        candidates = cy_registration_candidates("16154482")
+        assert len(candidates) > 1
+        for reg in candidates[:2]:
+            ensure_vendor_identity(db, vendor_name=f"V{reg}", vendor_key=reg)
+        assert find_registered_lookalike(db, "16154482") is None

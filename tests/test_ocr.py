@@ -175,6 +175,7 @@ class TestOcrImageWithRetry:
         cfg.ollama_ocr_model = "glm-ocr"
         cfg.ollama_url = "http://test:11434"
         cfg.ollama_ocr_fallback_model = "minicpm-v"
+        cfg.ocr_tile_min_aspect = 2.0
         mock_config.return_value = cfg
 
         # Primary: short, enhanced: short, fallback: good
@@ -215,11 +216,13 @@ class TestOcrImageWithRetry:
         cfg.ollama_ocr_model = "glm-ocr"
         cfg.ollama_url = "http://test:11434"
         cfg.ollama_ocr_fallback_model = "minicpm-v"
+        cfg.ocr_tile_min_aspect = 2.0
         mock_config.return_value = cfg
 
         mock_ocr.side_effect = [
             "ab",
             "abc",
+            VisionExtractionError("model not found"),
             VisionExtractionError("model not found"),
         ]
         text, was_enhanced = ocr_image_with_retry(sample_image)
@@ -235,6 +238,7 @@ class TestOcrImageWithRetry:
         cfg.ollama_ocr_model = "glm-ocr"
         cfg.ollama_url = "http://test:11434"
         cfg.ollama_ocr_fallback_model = "minicpm-v"
+        cfg.ocr_tile_min_aspect = 2.0
         mock_config.return_value = cfg
 
         mock_ocr.return_value = "A" * MIN_OCR_CHARS
@@ -257,6 +261,7 @@ class TestProactiveModelSelection:
         cfg.ollama_ocr_model = "glm-ocr"
         cfg.ollama_url = "http://test:11434"
         cfg.ollama_ocr_fallback_model = "minicpm-v"
+        cfg.ocr_tile_min_aspect = 2.0
         mock_config.return_value = cfg
 
         mock_ocr.return_value = "Greek receipt " * 5
@@ -275,6 +280,7 @@ class TestProactiveModelSelection:
         cfg.ollama_ocr_model = "glm-ocr"
         cfg.ollama_url = "http://test:11434"
         cfg.ollama_ocr_fallback_model = "minicpm-v"
+        cfg.ocr_tile_min_aspect = 2.0
         mock_config.return_value = cfg
 
         mock_ocr.return_value = "German receipt " * 5
@@ -292,6 +298,7 @@ class TestProactiveModelSelection:
         cfg.ollama_ocr_model = "glm-ocr"
         cfg.ollama_url = "http://test:11434"
         cfg.ollama_ocr_fallback_model = "minicpm-v"
+        cfg.ocr_tile_min_aspect = 2.0
         mock_config.return_value = cfg
 
         mock_ocr.return_value = "Receipt text " * 5
@@ -326,6 +333,7 @@ class TestProactiveModelSelection:
         cfg.ollama_ocr_model = "glm-ocr"
         cfg.ollama_url = "http://test:11434"
         cfg.ollama_ocr_fallback_model = "minicpm-v"
+        cfg.ocr_tile_min_aspect = 2.0
         mock_config.return_value = cfg
 
         mock_ocr.return_value = "Russian text " * 5
@@ -598,6 +606,7 @@ class TestRotationIntegration:
         cfg.ollama_ocr_model = "glm-ocr"
         cfg.ollama_url = "http://test:11434"
         cfg.ollama_ocr_fallback_model = "minicpm-v"
+        cfg.ocr_tile_min_aspect = 2.0
         mock_config.return_value = cfg
 
         mock_ocr.side_effect = ["ab", "abc"]
@@ -620,6 +629,7 @@ class TestRotationIntegration:
         cfg.ollama_ocr_model = "glm-ocr"
         cfg.ollama_url = "http://test:11434"
         cfg.ollama_ocr_fallback_model = "minicpm-v"
+        cfg.ocr_tile_min_aspect = 2.0
         mock_config.return_value = cfg
 
         mock_ocr.side_effect = ["ab", "abc", "Fallback good " * 5]
@@ -694,3 +704,422 @@ class TestOcrTimeoutConvertsToVisionError:
             mock_call.side_effect = httpx.ConnectError("Connection refused")
             with pytest.raises(VisionExtractionError, match="OCR failed after retries"):
                 _ocr_single(sample_image, "glm-ocr", "http://localhost:11434", 10.0)
+
+
+class TestContentBasedFallback:
+    """Fallback triggered by what the primary OCR returned, not by country."""
+
+    @staticmethod
+    def _cfg(fallback: str | None = "qwen3-vl:30b") -> MagicMock:
+        cfg = MagicMock()
+        cfg.ollama_ocr_model = "glm-ocr"
+        cfg.ollama_url = "http://test:11434"
+        cfg.ollama_ocr_fallback_model = fallback
+        cfg.ocr_fallback_timeout = 300.0
+        cfg.ocr_fallback_max_dim = 1600
+        cfg.ocr_tile_min_aspect = 2.0
+        cfg.ocr_tile_aspect = 1.6
+        cfg.ocr_tile_overlap = 0.2
+        return cfg
+
+    def test_is_degenerate(self) -> None:
+        from alibi.extraction.ocr import _is_degenerate
+
+        loop = "\n".join(["ИТОГ 100.00", "НДС 20%", "Кассир"] * 30)
+        legible = "\n".join(f"Товар {i}  {i}.50" for i in range(60))
+        assert _is_degenerate(loop) is True
+        assert _is_degenerate(legible) is False
+        assert _is_degenerate("short\nshort") is False
+
+    def test_trim_repetition_loop_keeps_one_pass(self) -> None:
+        from alibi.extraction.ocr import _trim_repetition_loop
+
+        head = ["SHOP LTD", "Main Str. 1", "Date 01/02/2026 10:00"]
+        block = ["Item Qty Price", "Tea 1.000 2.10", "Total 2.10", "Cash 2.10"]
+        loop = "\n".join(head + block + ["Thanks"] + block * 30 + ["Tot"])
+        assert _trim_repetition_loop(loop) == "\n".join(head + block + ["Thanks"])
+
+    def test_trim_repetition_loop_leaves_legible_reading(self) -> None:
+        from alibi.extraction.ocr import _trim_repetition_loop
+
+        legible = "\n".join(
+            [f"Item {i} {i}.50" for i in range(40)] + ["Item 3 3.50", "Total 9.00"]
+        )
+        assert _trim_repetition_loop(legible) == legible
+
+    def test_trim_repetition_loop_leaves_bulk_receipt(self) -> None:
+        # Few products bought many times, footer cut off: degenerate, but the
+        # lines recur in no fixed order, so they are purchases, not a loop.
+        from alibi.extraction.ocr import _trim_repetition_loop
+
+        products = ["Water 0.50", "Cola 1.20", "Bread 0.80"]
+        order = [0, 1, 0, 2, 2, 1, 0, 0, 1, 2, 1, 0, 2, 0, 1]
+        bulk = "\n".join(
+            ["SHOP LTD", "VAT CY00000000X"] + [products[i] for i in order * 3]
+        )
+        assert _trim_repetition_loop(bulk) == bulk
+
+    def test_paper_box_crops_receipt_on_dark_table(self) -> None:
+        from PIL import Image
+
+        from alibi.extraction.ocr import _paper_box
+
+        img = Image.new("RGB", (800, 1200), color=(40, 40, 40))
+        img.paste((250, 250, 250), (300, 100, 500, 1100))
+        box = _paper_box(img)
+        assert box is not None
+        x0, y0, x1, y1 = box
+        assert 260 <= x0 <= 310 and 490 <= x1 <= 540
+        assert 50 <= y0 <= 110 and 1090 <= y1 <= 1150
+        assert _paper_box(Image.new("RGB", (400, 600), "white")) is None
+
+    @patch("alibi.extraction.ocr.get_config")
+    @patch("alibi.extraction.ocr._ocr_single")
+    def test_primary_error_goes_to_fallback(
+        self, mock_ocr, mock_config, sample_image: Path
+    ) -> None:
+        mock_config.return_value = self._cfg()
+        mock_ocr.side_effect = [
+            VisionExtractionError("OCR HTTP error: 500"),
+            "Магазин\nХлеб 45.00\nИТОГ 45.00",
+        ]
+        prov: dict = {}
+        text, was_enhanced = ocr_image_with_retry(sample_image, provenance=prov)
+        assert "Хлеб" in text and was_enhanced is True
+        assert prov["model"] == "qwen3-vl:30b"
+        fb_call = mock_ocr.call_args_list[1]
+        assert fb_call[0][1] == "qwen3-vl:30b"
+        assert fb_call[0][3] == 300.0  # the fallback's longer timeout
+
+    @patch("alibi.extraction.ocr.get_config")
+    @patch("alibi.extraction.ocr._call_ollama_ocr")
+    def test_fallback_read_at_output_cap_is_marked_truncated(
+        self, mock_call, mock_config, tmp_path: Path
+    ) -> None:
+        from PIL import Image
+
+        mock_config.return_value = self._cfg()
+        # A wide photo: a truncated read is not retried in tiles.
+        sample_image = tmp_path / "wide.jpg"
+        Image.new("RGB", (300, 200), "white").save(sample_image, "JPEG")
+        mock_call.side_effect = [
+            {"error": "boom"},
+            {"response": "Магазин\nХлеб 45.00\nМолоко", "done_reason": "length"},
+        ]
+        prov: dict = {}
+        text, _ = ocr_image_with_retry(sample_image, provenance=prov)
+        assert "Хлеб 45.00" in text
+        assert prov == {"model": "qwen3-vl:30b", "route": "fallback_full_truncated"}
+
+    @patch("alibi.extraction.ocr.get_config")
+    @patch("alibi.extraction.ocr._ocr_single")
+    def test_failed_crop_read_retried_uncropped(
+        self, mock_ocr, mock_config, sample_image: Path
+    ) -> None:
+        mock_config.return_value = self._cfg()
+        mock_ocr.side_effect = [
+            VisionExtractionError("OCR HTTP error: 500"),
+            VisionExtractionError("OCR HTTP error: 500"),
+            "Магазин\nХлеб 45.00\nИТОГ 45.00",
+        ]
+        prov: dict = {}
+        text, _ = ocr_image_with_retry(sample_image, provenance=prov)
+        assert "Хлеб" in text
+        assert prov["route"] == "fallback_full"
+        assert mock_ocr.call_count == 3
+
+    @patch("alibi.extraction.ocr.get_config")
+    @patch("alibi.extraction.ocr._ocr_single")
+    def test_primary_error_without_fallback_raises(
+        self, mock_ocr, mock_config, sample_image: Path
+    ) -> None:
+        mock_config.return_value = self._cfg(fallback=None)
+        mock_ocr.side_effect = VisionExtractionError("OCR HTTP error: 500")
+        with pytest.raises(VisionExtractionError):
+            ocr_image_with_retry(sample_image)
+
+    @patch("alibi.extraction.ocr.get_config")
+    @patch("alibi.extraction.ocr._ocr_single")
+    def test_repetition_loop_replaced_by_fallback(
+        self, mock_ocr, mock_config, sample_image: Path
+    ) -> None:
+        mock_config.return_value = self._cfg()
+        loop = "\n".join(["Молоко 89.90", "НДС 10%", "Кассир"] * 40)
+        clean = "\n".join(f"Товар {i} {i}.90" for i in range(12))
+        mock_ocr.side_effect = [loop, clean]
+        text, was_enhanced = ocr_image_with_retry(sample_image)
+        assert text == clean and was_enhanced is True
+
+    @patch("alibi.extraction.ocr.get_config")
+    @patch("alibi.extraction.ocr._ocr_single")
+    def test_provenance_primary_read(
+        self, mock_ocr, mock_config, sample_image: Path
+    ) -> None:
+        mock_config.return_value = self._cfg()
+        mock_ocr.return_value = "Store\nBread 1.00\nMilk 2.00\nTOTAL 3.00"
+        prov: dict = {}
+        ocr_image_with_retry(sample_image, provenance=prov)
+        assert prov == {"model": "glm-ocr", "route": "primary"}
+
+    @patch("alibi.extraction.ocr.get_config")
+    @patch("alibi.extraction.ocr._ocr_single")
+    def test_provenance_records_fallback_model(
+        self, mock_ocr, mock_config, sample_image: Path
+    ) -> None:
+        mock_config.return_value = self._cfg()
+        mock_ocr.side_effect = [
+            VisionExtractionError("OCR HTTP error: 500"),
+            "Магазин\nХлеб 45.00\nИТОГ 45.00",
+        ]
+        prov: dict = {}
+        ocr_image_with_retry(sample_image, provenance=prov)
+        # sample_image is plain white: no paper region, so the whole photo
+        # was read even though the crop path ran.
+        assert prov == {"model": "qwen3-vl:30b", "route": "fallback_full"}
+
+    @patch("alibi.extraction.ocr._paper_box", return_value=(10, 10, 150, 280))
+    @patch("alibi.extraction.ocr.get_config")
+    @patch("alibi.extraction.ocr._ocr_single")
+    def test_provenance_crop_and_uncropped_retry(
+        self, mock_ocr, mock_config, mock_box, sample_image: Path
+    ) -> None:
+        mock_config.return_value = self._cfg()
+        mock_ocr.side_effect = [
+            VisionExtractionError("OCR HTTP error: 500"),
+            "Магазин\nХлеб 45.00\nИТОГ 45.00",
+        ]
+        prov: dict = {}
+        ocr_image_with_retry(sample_image, provenance=prov)
+        assert prov == {"model": "qwen3-vl:30b", "route": "fallback_crop"}
+
+        mock_ocr.side_effect = [
+            VisionExtractionError("OCR HTTP error: 500"),
+            VisionExtractionError("OCR HTTP error: 500"),
+            "Магазин\nХлеб 45.00\nИТОГ 45.00",
+        ]
+        prov = {}
+        ocr_image_with_retry(sample_image, provenance=prov)
+        assert prov == {"model": "qwen3-vl:30b", "route": "fallback_full"}
+
+    @patch("alibi.extraction.ocr.get_config")
+    @patch("alibi.extraction.ocr._ocr_single")
+    def test_provenance_loop_replaced_by_fallback(
+        self, mock_ocr, mock_config, sample_image: Path
+    ) -> None:
+        mock_config.return_value = self._cfg()
+        loop = "\n".join(["Молоко 89.90", "НДС 10%", "Кассир"] * 40)
+        clean = "\n".join(f"Товар {i} {i}.90" for i in range(12))
+        mock_ocr.side_effect = [loop, clean]
+        prov: dict = {}
+        ocr_image_with_retry(sample_image, provenance=prov)
+        assert prov["model"] == "qwen3-vl:30b"
+
+    @patch("alibi.extraction.ocr.get_config")
+    @patch("alibi.extraction.ocr._ocr_single")
+    def test_provenance_keeps_primary_when_fallback_rejected(
+        self, mock_ocr, mock_config, sample_image: Path
+    ) -> None:
+        mock_config.return_value = self._cfg()
+        loop = "\n".join(["Молоко 89.90", "НДС 10%", "Кассир"] * 40)
+        mock_ocr.side_effect = [loop, "x"]
+        prov: dict = {}
+        ocr_image_with_retry(sample_image, provenance=prov)
+        assert prov["model"] == "glm-ocr"
+        assert prov["route"] == "primary"
+
+    @patch("alibi.extraction.ocr.get_config")
+    @patch("alibi.extraction.ocr._ocr_single")
+    def test_kept_primary_loop_is_trimmed(
+        self, mock_ocr, mock_config, sample_image: Path
+    ) -> None:
+        mock_config.return_value = self._cfg()
+        receipt = ["SHOP LTD", "Receipt date 01/02/2026", "Tea 1.000 2.10"]
+        tail = ["Total 2.10", "Card 2.10", "Change 0.00", "Thanks"]
+        mock_ocr.side_effect = [
+            "\n".join(receipt + tail * 30),
+            "x",  # fallback reading, worse than the primary
+        ]
+        text, _ = ocr_image_with_retry(sample_image)
+        assert text == "\n".join(receipt + tail)
+
+
+class TestLoopCut:
+    """One pass of a glm-ocr repetition loop whose passes differ by typos."""
+
+    _PASS = [
+        "КАФЕ ТЕСТ",
+        "Касса 3  Чек 0045",
+        "Дата 12.03.2026 14:20",
+        "Чай зеленый 1.000 x 150.00",
+        "Пирожное картошка 2.000 x 230.00",
+        "ИТОГО 610.00",
+        "Безналичными 610.00",
+        "ИНН 7707000000",
+    ]
+
+    @classmethod
+    def _typo_pass(cls, n: int) -> list[str]:
+        # one character of one line changes per pass, as OCR typos do
+        lines = list(cls._PASS)
+        k = 1 + n % (len(lines) - 1)
+        lines[k] = lines[k][:-1] + "X"
+        return lines
+
+    def test_typo_loop_is_cut_to_the_first_pass(self) -> None:
+        from alibi.extraction.ocr import _cut_to_first_period
+
+        loop = [ln for n in range(8) for ln in self._typo_pass(n)]
+        cut = _cut_to_first_period("\n".join(loop))
+        assert cut.splitlines() == self._typo_pass(0)
+
+    def test_legible_receipt_with_a_repeated_item_is_unchanged(self) -> None:
+        from alibi.extraction.ocr import _dedupe_loop
+
+        lines = [f"Товар {i} {i}.50" for i in range(20)] + ["Товар 3 3.50", "ИТОГО 9"]
+        assert _dedupe_loop("\n".join(lines)) == "\n".join(lines)
+
+    def test_first_line_printed_again_in_the_footer_is_not_a_pass(self) -> None:
+        from alibi.extraction.ocr import _cut_to_first_period
+
+        # Vendor line recurs in the footer, followed by other lines: the
+        # first-period cut must not take the footer for a second pass.
+        body = [f"Позиция {i} {i}.00" for i in range(6)]
+        one = ["ООО ДИВА", "Чек"] + body + ["ИТОГ 15.00", "ООО ДИВА", "ИНН 770700"]
+        text = "\n".join(one + one[2:] * 20)
+        assert _cut_to_first_period(text) == text
+
+    def test_garbage_first_line_falls_back_to_the_loop_trim(self) -> None:
+        from alibi.extraction.ocr import _dedupe_loop
+
+        head = ["#!", "SHOP LTD", "Main Str. 1", "Date 01/02/2026 10:00"]
+        block = ["Item Qty Price", "Tea 1.000 2.10", "Total 2.10", "Cash 2.10"]
+        loop = "\n".join(head + block + ["Thanks"] + block * 30)
+        assert _dedupe_loop(loop) == "\n".join(head + block + ["Thanks"])
+
+    def test_bulk_receipt_in_any_order_is_unchanged(self) -> None:
+        from alibi.extraction.ocr import _dedupe_loop
+
+        products = ["Water 0.50", "Cola 1.20", "Bread 0.80"]
+        order = [0, 1, 0, 2, 2, 1, 0, 0, 1, 2, 1, 0, 2, 0, 1]
+        bulk = "\n".join(
+            ["SHOP LTD", "VAT CY00000000X"] + [products[i] for i in order * 3]
+        )
+        assert _dedupe_loop(bulk) == bulk
+
+
+class TestPaperBoxHull:
+    @staticmethod
+    def _table(width: int = 800, height: int = 1200):
+        from PIL import Image
+
+        return Image.new("RGB", (width, height), color=(40, 40, 40))
+
+    def test_grey_bands_do_not_cut_off_the_top(self) -> None:
+        from PIL import ImageDraw
+
+        from alibi.extraction.ocr import _paper_box
+
+        img = self._table()
+        img.paste((250, 250, 250), (200, 0, 600, 1100))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((200, 180, 600, 220), fill=(128, 128, 128))
+        draw.rectangle((200, 480, 600, 520), fill=(128, 128, 128))
+        box = _paper_box(img)
+        assert box is not None
+        assert box[1] <= 10 and box[3] >= 1100
+
+    def test_shadowed_lower_paper_stays_inside_the_box(self) -> None:
+        from PIL import ImageDraw
+
+        from alibi.extraction.ocr import _paper_box
+
+        img = self._table()
+        img.paste((250, 250, 250), (200, 100, 600, 1100))
+        draw = ImageDraw.Draw(img)
+        for y in range(733, 1100):
+            v = int(245 - 105 * (y - 733) / 367)
+            draw.line((200, y, 599, y), fill=(v, v, v))
+        box = _paper_box(img)
+        assert box is not None and box[3] >= 1100 - 24
+
+    def test_second_sheet_far_away_is_not_merged(self) -> None:
+        from alibi.extraction.ocr import _paper_box
+
+        img = self._table()
+        img.paste((250, 250, 250), (200, 50, 600, 400))
+        img.paste((250, 250, 250), (200, 640, 600, 1100))
+        box = _paper_box(img)
+        assert box is not None and box[1] > 400
+
+    def test_paper_filling_the_frame_is_not_cropped(self) -> None:
+        from PIL import Image
+
+        from alibi.extraction.ocr import _paper_box
+
+        assert _paper_box(Image.new("RGB", (800, 1200), (250, 250, 250))) is None
+        wall = Image.new("RGB", (800, 1200), (235, 235, 235))
+        wall.paste((250, 250, 250), (60, 60, 740, 1140))
+        assert _paper_box(wall) is None
+
+    def test_small_specks_on_the_table_are_ignored(self) -> None:
+        import random
+
+        from PIL import ImageDraw
+
+        from alibi.extraction.ocr import _paper_box
+
+        img = self._table()
+        img.paste((250, 250, 250), (300, 100, 500, 1100))
+        draw = ImageDraw.Draw(img)
+        rnd = random.Random(1)
+        for _ in range(60):
+            x, y = rnd.randint(0, 780), rnd.randint(0, 1180)
+            draw.rectangle((x, y, x + 12, y + 12), fill=(230, 230, 230))
+        box = _paper_box(img)
+        assert box is not None
+        assert box[1] >= 20 and box[3] <= 1180 and box[0] >= 200 and box[2] <= 600
+
+
+class TestFallbackArbitration:
+    _FULL = "КАФЕ ТЕСТ\nИНН 7707000000\nДата 12.03.2026 14:20\nЧай 150.00\nИТОГО 150.00"
+    _CROP = "Чай 150.00\nОплата 150.00\nИТОГО 150.00"
+
+    def test_headerless_fallback_does_not_replace_a_fuller_reading(self) -> None:
+        from alibi.extraction.ocr import _fallback_is_better
+
+        assert _fallback_is_better(self._CROP, self._FULL) is False
+
+    def test_fuller_fallback_replaces_a_poorer_reading(self) -> None:
+        from alibi.extraction.ocr import _fallback_is_better
+
+        assert _fallback_is_better(self._FULL, self._CROP) is True
+
+    def test_full_basket_fallback_without_header_replaces_a_one_item_reading(
+        self,
+    ) -> None:
+        from alibi.extraction.ocr import _fallback_is_better
+        from alibi.extraction.ocr_select import cross_check_total
+
+        kept = (
+            "SUPERMARKET LTD\nVAT: CY10431313S\nDate: 10/12/2026 12:30\n"
+            "MILK 1L 1.50\nTOTAL 50.00"
+        )
+        fb = (
+            "MILK 1L 1.50\nBREAD 2.00\nCOFFEE 10.00\nCHEESE 12.50\nWINE 24.00\n"
+            "TOTAL 50.00\nCASH 50.00"
+        )
+        assert _fallback_is_better(fb, kept) is True
+        # the cropped header is reported, not hidden: the pair is 'partial'
+        assert cross_check_total(50.0, kept, kept_text=fb) == "partial"
+
+    def test_fallback_that_does_not_reconcile_keeps_the_header_rule(self) -> None:
+        from alibi.extraction.ocr import _fallback_is_better
+
+        kept = "SHOP\nVAT: CY10431313S\nDate: 10/12/2026\nMILK 1L 1.50\nTOTAL 50.00"
+        fb = "MILK 1L 1.50\nBREAD 2.00\nCOFFEE 10.00\nCHEESE 12.50\nTOTAL 50.00"
+        assert _fallback_is_better(fb, kept) is False
+
+    def test_fallback_replaces_an_empty_reading(self) -> None:
+        from alibi.extraction.ocr import _fallback_is_better
+
+        assert _fallback_is_better(self._CROP, "") is True

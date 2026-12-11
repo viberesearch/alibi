@@ -247,7 +247,7 @@ class ReportGenerator:
                 COALESCE(fi.category, 'uncategorized') as category,
                 SUM(fi.total_price) as total,
                 COUNT(*) as count
-            FROM fact_items fi
+            FROM reliable_fact_items fi
             JOIN facts f ON fi.fact_id = f.id
             WHERE f.fact_type IN ('purchase', 'subscription_payment')
               AND f.event_date >= ?

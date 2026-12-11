@@ -478,6 +478,30 @@ class TestEnrichPendingByName:
         results = enrich_pending_by_name(db, limit=10)
         assert results == []
 
+    def test_skips_user_confirmed(self, db):
+        """A confirmed row with a blank brand keeps its stamp."""
+        _seed_enriched_item(
+            db,
+            "known-1",
+            "Milk 1L",
+            brand="Farm Fresh",
+            category="Dairy",
+            barcode="1111111111111",
+        )
+        _seed_enriched_item(
+            db, "target-1", "Milk 1L", brand=None, category="Dairy", barcode=None
+        )
+        db.get_connection().execute(
+            "UPDATE fact_items SET enrichment_source = 'user_confirmed' "
+            "WHERE id = 'target-1'"
+        )
+
+        assert enrich_pending_by_name(db, limit=10) == []
+        row = db.fetchone(
+            "SELECT enrichment_source FROM fact_items WHERE id = 'target-1'"
+        )
+        assert row["enrichment_source"] == "user_confirmed"
+
     def test_empty_db_returns_empty(self, db):
         results = enrich_pending_by_name(db)
         assert results == []
@@ -656,3 +680,108 @@ class TestFTS5:
         )
         result = resolve_product(db, "Completely Different Thing")
         assert result is None
+
+
+# ===========================================================================
+# Churn: a steady state writes nothing (round 8, R5.8)
+# ===========================================================================
+
+
+def _events(db) -> int:
+    return db.fetchone("SELECT COUNT(*) AS n FROM correction_events")["n"]
+
+
+def _state(db, item_id: str) -> tuple:
+    row = db.fetchone(
+        "SELECT brand, category, enrichment_source, enrichment_confidence "
+        "FROM fact_items WHERE id = ?",
+        (item_id,),
+    )
+    return tuple(row)
+
+
+class TestResolverSteadyState:
+    def test_row_never_resolves_to_itself(self, db):
+        """The only candidate is the row itself: no match, nothing written."""
+        _seed_enriched_item(db, "only", "Oat Drink", category="Drinks")
+        assert resolve_product(db, "Oat Drink") is not None  # sanity: self-match
+        assert resolve_product(db, "Oat Drink", exclude_item_id="only") is None
+
+        before = _state(db, "only")
+        result = enrich_item_by_name(db, "only", "Oat Drink")
+        assert result.success is False
+        assert _state(db, "only") == before
+
+    def test_unbranded_group_is_left_alone_and_cycles_write_nothing(self, db):
+        """Three same-name rows with a category and no brand, and no branded
+        candidate anywhere: two cycles change no row and log no event."""
+        for i in range(3):
+            _seed_enriched_item(db, f"r{i}", "Local Honey", category="Pantry")
+        before = [_state(db, f"r{i}") for i in range(3)]
+        events = _events(db)
+
+        enrich_pending_by_name(db, limit=50)
+        enrich_pending_by_name(db, limit=50)
+
+        assert [_state(db, f"r{i}") for i in range(3)] == before
+        assert _events(db) == events
+
+    def test_brand_filled_once_then_converged(self, db):
+        _seed_enriched_item(db, "known", "Gouda Slices", brand="Arla", category="Dairy")
+        for i in range(3):
+            _seed_enriched_item(db, f"r{i}", "Gouda Slices", category="Dairy")
+        first = enrich_pending_by_name(db, limit=50)
+        assert sum(1 for r in first if r.success) == 3
+        events = _events(db)
+        states = [_state(db, f"r{i}") for i in range(3)]
+        assert all(s[0] == "Arla" and s[2] == "product_resolver" for s in states)
+
+        second = enrich_pending_by_name(db, limit=50)
+        assert second == []
+        assert _events(db) == events
+        assert [_state(db, f"r{i}") for i in range(3)] == states
+
+    def test_blank_category_filled_without_touching_siblings(self, db):
+        _seed_enriched_item(db, "known", "Rice 1kg", brand="Uncle", category="Grains")
+        _seed_enriched_item(db, "gap", "Rice 1kg")
+        _seed_enriched_item(db, "sib", "Rice 1kg", category="Pantry")
+        sib_before = _state(db, "sib")
+
+        enrich_item_by_name(db, "gap", "Rice 1kg")
+
+        assert _state(db, "gap")[0] == "Uncle"  # the branded copy, not the bare one
+        assert _state(db, "gap")[2] == "product_resolver"
+        assert _state(db, "sib") == sib_before
+
+    def test_existing_values_are_not_rewritten(self, db):
+        """A row that has a category keeps it even when the match differs."""
+        _seed_enriched_item(db, "known", "Tea Bags", brand="Lipton", category="Tea")
+        _seed_enriched_item(db, "mine", "Tea Bags", category="Beverages")
+        enrich_item_by_name(db, "mine", "Tea Bags")
+        assert _state(db, "mine")[:2] == ("Lipton", "Beverages")
+
+    def test_category_gaps_are_reached_before_brand_only_rows(self, db):
+        """Brand-only rows ahead of the window do not starve a real gap."""
+        for i in range(8):
+            _seed_enriched_item(db, f"a{i:02d}", f"Unique Item {i}", category="Misc")
+        _seed_enriched_item(
+            db, "zz-known", "Rice 1kg", brand="Uncle", category="Grains"
+        )
+        _seed_enriched_item(db, "zz-gap", "Rice 1kg")
+
+        results = enrich_pending_by_name(db, limit=3)
+
+        assert results[0].item_id == "zz-gap"
+        assert results[0].success is True
+        assert _state(db, "zz-gap")[:2] == ("Uncle", "Grains")
+
+    def test_confirmed_row_is_not_selected(self, db):
+        _seed_enriched_item(db, "known", "Rice 1kg", brand="Uncle", category="Grains")
+        _seed_enriched_item(db, "mine", "Rice 1kg")
+        db.get_connection().execute(
+            "UPDATE fact_items SET enrichment_source = 'user_confirmed' "
+            "WHERE id = 'mine'"
+        )
+        db.get_connection().commit()
+        assert enrich_pending_by_name(db, limit=10) == []
+        assert _state(db, "mine")[2] == "user_confirmed"

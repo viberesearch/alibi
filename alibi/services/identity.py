@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from uuid import uuid4
 
 from alibi.db.connection import DatabaseManager
 from alibi.identities.matching import find_vendor_identity
@@ -117,6 +118,15 @@ def merge_vendors(
         return False
 
     with db.transaction() as cursor:
+        # A member both hold stays once (identity_members is unique per
+        # identity, type and value).
+        cursor.execute(
+            "DELETE FROM identity_members WHERE identity_id = ? AND EXISTS ("
+            "SELECT 1 FROM identity_members a WHERE a.identity_id = ? "
+            "AND a.member_type = identity_members.member_type "
+            "AND a.value = identity_members.value)",
+            (identity_id_b, identity_id_a),
+        )
         # Move all members from b -> a.
         cursor.execute(
             "UPDATE identity_members SET identity_id = ? WHERE identity_id = ?",
@@ -134,3 +144,49 @@ def merge_vendors(
         identity_id_a[:8],
     )
     return True
+
+
+def link_vendor_label(db: DatabaseManager, identity_id: str, label: str) -> int:
+    """Record the owner's decision that a printed name belongs to a merchant.
+
+    A card terminal often prints a label ("Multicook", "PLUS 07") instead of the
+    company that issues the receipt. The label's name and slug become members of
+    the merchant's identity as the owner's decision (source "user"), and any
+    identity without a registration ID that holds the label is merged into it.
+    Later documents printing only the label then resolve to the merchant
+    (``matching._ensure_name_only_identity``) and pair with its receipts.
+
+    Returns:
+        The number of name-only identities merged into ``identity_id``.
+    """
+    from alibi.identities import matching
+    from alibi.identities import store as _store
+    from alibi.normalizers.vendors import normalize_vendor_slug
+
+    if _store.get_identity(db, identity_id) is None:
+        raise ValueError(f"No identity {identity_id}")
+    slug = normalize_vendor_slug(label)
+    pairs = [("name", label)] + ([("normalized_name", slug)] if slug else [])
+    merged = 0
+    for member_type, value in pairs:
+        for row in db.fetchall(
+            "SELECT DISTINCT identity_id FROM identity_members "
+            "WHERE member_type = ? AND value = ? AND identity_id != ?",
+            (member_type, value, identity_id),
+        ):
+            other = _store.get_identity(db, row["identity_id"])
+            if other and not matching._registrations(other):
+                merged += merge_vendors(db, identity_id, other["id"])
+    with db.transaction() as cursor:
+        for member_type, value in pairs:
+            cursor.execute(
+                "INSERT OR IGNORE INTO identity_members "
+                "(id, identity_id, member_type, value, source) VALUES (?, ?, ?, ?, 'user')",
+                (str(uuid4()), identity_id, member_type, value),
+            )
+            cursor.execute(
+                "UPDATE identity_members SET source = 'user' "
+                "WHERE identity_id = ? AND member_type = ? AND value = ?",
+                (identity_id, member_type, value),
+            )
+    return merged

@@ -1437,3 +1437,34 @@ class TestRegionBoundaryLearning:
         updated = record_extraction_observation(tpl, confidence=0.9)
         assert updated.typical_header_lines == 5
         assert updated.typical_footer_ratio == 0.8
+
+
+class TestIdentityHoldsRegistration:
+    """Cached vendor details apply only to an identity found by a registration."""
+
+    def _identity(self, db):
+        from alibi.identities.store import add_member, create_identity
+
+        identity_id = create_identity(
+            db, entity_type="vendor", canonical_name="BALOO LTD"
+        )
+        add_member(db, identity_id, "name", "Baloo")
+        add_member(db, identity_id, "vat_number", "HE452255")
+        return identity_id
+
+    def test_registration_printed_or_configured(self, db):
+        from alibi.extraction.templates import identity_holds_registration
+
+        identity_id = self._identity(db)
+        assert identity_holds_registration(db, identity_id, [None, "HE 452255"])
+        assert identity_holds_registration(db, identity_id, ["he452255"])
+
+    def test_name_or_location_hint_is_not_a_registration(self, db):
+        from alibi.extraction.templates import identity_holds_registration
+
+        identity_id = self._identity(db)
+        # Hint 'Baloo' found the identity; the document prints nothing or
+        # another company's number
+        assert not identity_holds_registration(db, identity_id, [None, ""])
+        assert not identity_holds_registration(db, identity_id, ["HE777777"])
+        assert not identity_holds_registration(db, "missing", ["HE452255"])

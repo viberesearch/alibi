@@ -186,6 +186,56 @@ class TestWriteYamlCache:
 
         assert result is None
 
+    def test_write_records_ocr_model_and_route(self, tmp_path: Path) -> None:
+        source = tmp_path / "receipt.jpg"
+        source.touch()
+
+        result = write_yaml_cache(
+            source,
+            {"vendor": "Test"},
+            "receipt",
+            ocr_model="qwen3-vl:30b",
+            ocr_route="fallback_crop",
+        )
+
+        assert result is not None
+        with open(result) as f:
+            meta = yaml.safe_load(f)["_meta"]
+        assert meta["version"] == YAML_VERSION
+        assert meta["ocr_model"] == "qwen3-vl:30b"
+        assert meta["ocr_route"] == "fallback_crop"
+
+    def test_write_omits_ocr_route_when_unknown(self, tmp_path: Path) -> None:
+        source = tmp_path / "receipt.jpg"
+        source.touch()
+
+        result = write_yaml_cache(source, {"vendor": "Test"}, "receipt", ocr_model="x")
+
+        assert result is not None
+        with open(result) as f:
+            meta = yaml.safe_load(f)["_meta"]
+        assert "ocr_route" not in meta
+
+    def test_old_file_without_route_still_reads(self, tmp_path: Path) -> None:
+        source = tmp_path / "receipt.jpg"
+        source.touch()
+        yaml_path = get_yaml_path(source)
+        yaml_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(yaml_path, "w") as f:
+            yaml.dump(
+                {
+                    "_meta": {"version": YAML_VERSION, "ocr_model": "glm-ocr"},
+                    "document_type": "receipt",
+                    "vendor": "Test",
+                },
+                f,
+            )
+
+        data = read_yaml_cache(source)
+
+        assert data is not None
+        assert data["vendor"] == "Test"
+
 
 class TestReadYamlCache:
     """Tests for reading YAML cache files."""
@@ -638,3 +688,46 @@ class TestFindYamlAcrossUsers:
         # Default (system) scope does not see it; store-wide scope does.
         assert yc.find_yaml_in_store(source) is None
         assert yc.find_yaml_in_store(source, user_id=None) == yaml_file
+
+    def _yaml(self, path: Path, source: Path, file_hash: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            yaml.safe_dump(
+                {
+                    "_meta": {
+                        "version": 5,
+                        "source_path": str(source.resolve()),
+                        "file_hash": file_hash,
+                    },
+                    "vendor": source.parent.name,
+                }
+            )
+        )
+        return path
+
+    def test_same_stem_of_another_document_is_skipped(self, tmp_path, monkeypatch):
+        import alibi.extraction.yaml_cache as yc
+
+        store = tmp_path / "yaml_store"
+        monkeypatch.setattr(yc, "_get_yaml_store_root", lambda: store)
+        mine = tmp_path / "trip_b" / "IMG_0001.jpeg"
+        other = tmp_path / "trip_a" / "IMG_0001.jpeg"
+        self._yaml(store / "system" / "invoice" / "IMG_0001.alibi.yaml", other, "h-a")
+        assert yc.find_yaml_in_store(mine, user_id=None, file_hash="h-b") is None
+        own = self._yaml(
+            store / "user-b" / "receipt" / "IMG_0001.alibi.yaml", mine, "h-b"
+        )
+        assert yc.find_yaml_in_store(mine, user_id=None, file_hash="h-b") == own
+
+    def test_moved_original_is_found_by_file_hash(self, tmp_path, monkeypatch):
+        import alibi.extraction.yaml_cache as yc
+
+        store = tmp_path / "yaml_store"
+        monkeypatch.setattr(yc, "_get_yaml_store_root", lambda: store)
+        old = tmp_path / "archive" / "IMG_0002.jpeg"
+        new = tmp_path / "payments" / "IMG_0002.jpeg"
+        found = self._yaml(
+            store / "system" / "receipt" / "IMG_0002.alibi.yaml", old, "h"
+        )
+        assert yc.find_yaml_in_store(new, file_hash="h") == found
+        assert yc.find_yaml_in_store(new, file_hash="other") is None

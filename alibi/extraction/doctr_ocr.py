@@ -290,7 +290,7 @@ def compare_ocr(image_path: Path, ollama_url: str | None = None) -> dict[str, An
 
         t0 = time.monotonic()
         ollama_text, was_enhanced = ocr_image_with_retry(
-            image_path, ollama_url=ollama_url, timeout=60.0
+            image_path, ollama_url=ollama_url, timeout=60.0, use_apple_vision=False
         )
         elapsed = time.monotonic() - t0
         results["ollama"] = {

@@ -10,22 +10,32 @@ A vendor chain shares the same registration across all stores, even if
 addresses differ. Registration is therefore the primary lookup key.
 
 When no registration is present, we fall back to normalized vendor name
-matching against the facts table.
+matching against the facts table: the same name after case, punctuation and
+legal-suffix normalization, never a name that merely contains it. A name is
+evidence for clustering, never identity: it never copies a registration onto
+facts, and what history fills in (phone, website, VAT) stays in
+``extracted["_enriched"]``, apart from what the document prints.
 """
 
 import hashlib
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any
 
 from alibi.db.connection import DatabaseManager
 from alibi.db import v2_store
+from alibi.extraction.templates import clean_vendor_detail
 
 logger = logging.getLogger(__name__)
 
 # Minimum similarity ratio for fuzzy product name matching
 _PRODUCT_NAME_SIMILARITY = 0.75
+
+# A known product name is a respelling target once the vendor's facts carry it
+# on this many item rows (one stray row may be an OCR misread itself)
+_TARGET_MIN_SEEN = 2
 
 # Minimum similarity ratio for vendor name suggestion
 _VENDOR_NAME_SIMILARITY = 0.5
@@ -125,10 +135,10 @@ def check_vendor_identity(
 
     Lookup priority:
     1. Registration ID (VAT) — strongest, same across all stores in a chain
-    2. Fallback: fuzzy vendor name match against facts table
+    2. Fallback: the same vendor name (normalized) among the facts
 
-    If the extracted vendor name differs from the canonical, suggests a
-    correction to the most common historical name.
+    A registration match suggests the most common historical name when the
+    extracted name differs. A name match only identifies the vendor for scoping.
 
     Args:
         db: Database manager.
@@ -157,13 +167,13 @@ def check_vendor_identity(
 
     # Path 2: Fallback — name-based lookup against facts table
     if extracted_vendor:
+        # Same name after normalization: evidence that scopes later lookups. It
+        # corrects nothing, since the printed name (or a person's edit of it)
+        # only differs in case, punctuation or legal suffix.
         known_facts_vendors = v2_store.find_matching_fact_vendors(db, extracted_vendor)
         if known_facts_vendors:
             result.vendor_identified = True
             result.known_vendor_name = known_facts_vendors[0]
-            return _suggest_vendor_correction(
-                result, extracted_vendor, known_facts_vendors, "name_match"
-            )
 
     return result
 
@@ -228,52 +238,63 @@ def check_product_names(
     db: DatabaseManager,
     extracted: dict[str, Any],
     vendor_name: str,
+    vendor_keys: Sequence[str] | None = None,
 ) -> list[HistoricalCorrection]:
     """Check line item names against historical product names for this vendor.
 
-    If a product name is a fuzzy match for a known product, suggests the
-    known name for consistency.
+    If a product name is a one-word OCR typo of a name this vendor's facts
+    already carry (``is_item_typo_of``), suggests the known name for
+    consistency. A name the vendor already carries as printed, a line the owner
+    confirmed, and a name that differs by a short or numeric word are left alone.
 
     Args:
         db: Database manager.
         extracted: Extraction dict with line_items.
         vendor_name: Vendor name to look up products for.
+        vendor_keys: The vendor's keys (a registered vendor is these alone).
 
     Returns:
         List of corrections for product names.
     """
+    from alibi.identities.matching import is_item_typo_of
+
     line_items = extracted.get("line_items") or []
     if not line_items or not vendor_name:
         return []
 
-    known_products = v2_store.get_known_product_names_for_vendor(db, vendor_name)
+    known_products = v2_store.get_known_product_names_for_vendor(
+        db, vendor_name, vendor_keys, min_count=_TARGET_MIN_SEEN
+    )
     if not known_products:
         return []
+    printed = v2_store.get_vendor_item_names(db, vendor_name, vendor_keys)
 
     corrections: list[HistoricalCorrection] = []
 
     for i, item in enumerate(line_items):
         name = (item.get("name") or "").strip()
-        if not name:
+        if not name or item.get("confirmed"):
+            continue
+        if name.lower() in printed:
             continue
 
-        best_match, ratio = _best_product_match(name, known_products)
-        if best_match is None:
-            continue
+        best_match: str | None = None
+        best_ratio = 0.0
+        for known in known_products:
+            if not is_item_typo_of(name, known):
+                continue
+            ratio = SequenceMatcher(None, name.lower(), known.lower()).ratio()
+            if ratio > best_ratio:
+                best_match, best_ratio = known, ratio
 
-        # Exact match — already consistent
-        if ratio >= 0.99:
-            continue
-
-        # Close match — suggest correction
-        if ratio >= _PRODUCT_NAME_SIMILARITY:
+        if best_match is not None and best_ratio >= _PRODUCT_NAME_SIMILARITY:
             corrections.append(
                 HistoricalCorrection(
                     field=f"line_items[{i}].name",
                     original=name,
                     suggested=best_match,
                     reason="product_name_consistency",
-                    confidence=ratio,
+                    confidence=best_ratio,
                 )
             )
 
@@ -284,16 +305,21 @@ def check_vendor_details(
     db: DatabaseManager,
     extracted: dict[str, Any],
     vendor_name: str,
+    vendor_keys: Sequence[str] | None = None,
 ) -> list[HistoricalCorrection]:
-    """Enrich vendor details from historical records.
+    """Look up vendor details history for the details a document does not print.
 
-    If vendor_phone or vendor_website are missing, fills from history.
-    Does NOT override address (varies per store in a chain).
+    If vendor_phone or vendor_website are missing, suggests them from this
+    vendor's history (its keys, or its exact name; see
+    ``v2_store.get_vendor_details_history``). Does NOT suggest an address (it
+    varies per store in a chain). The caller keeps the suggestions apart from
+    the printed fields.
 
     Args:
         db: Database manager.
         extracted: Extraction dict.
         vendor_name: Vendor name to look up.
+        vendor_keys: The vendor's keys.
 
     Returns:
         List of enrichment corrections.
@@ -301,21 +327,21 @@ def check_vendor_details(
     if not vendor_name:
         return []
 
-    history = v2_store.get_vendor_details_history(db, vendor_name)
+    history = v2_store.get_vendor_details_history(db, vendor_name, vendor_keys)
     corrections: list[HistoricalCorrection] = []
 
-    # Enrich missing fields (not address — that's per-store)
     for field_name, extraction_key in [
         ("phone", "vendor_phone"),
         ("website", "vendor_website"),
     ]:
-        known_values = history.get(field_name, [])
+        known_values = [
+            v for v in history.get(field_name, []) if clean_vendor_detail(field_name, v)
+        ]
         if not known_values:
             continue
 
         current = (extracted.get(extraction_key) or "").strip()
         if not current:
-            # Missing — fill from history
             corrections.append(
                 HistoricalCorrection(
                     field=extraction_key,
@@ -326,13 +352,15 @@ def check_vendor_details(
                 )
             )
 
-    # VAT enrichment — if missing in extraction but known in history
+    # VAT known in history for this vendor. It is only a hint: a name match is
+    # not identity, so a document without a printed VAT must not join a
+    # registered vendor or carry its id into cloud formation.
     known_regs = history.get("vat_number", [])
     current_reg = (extracted.get("vendor_vat") or "").strip()
     if not current_reg and known_regs:
         corrections.append(
             HistoricalCorrection(
-                field="vendor_vat",
+                field="vendor_vat_inferred",
                 original="",
                 suggested=known_regs[0],
                 reason="vendor_detail_enrichment",
@@ -343,35 +371,59 @@ def check_vendor_details(
     return corrections
 
 
-def backfill_vendor_key(
-    db: DatabaseManager,
-    registration: str,
-    vendor_name: str,
-) -> int:
-    """Backfill vendor_key on old facts when a registration is first discovered.
+def _vendor_keys(db: DatabaseManager, registration: str, vendor_name: str) -> list[str]:
+    """The keys that are one vendor: its registration key and its identity's.
 
-    Computes the old name-hash key and the new registration-based key,
-    then updates all facts that had the old key.
-
-    Args:
-        db: Database manager.
-        registration: Newly discovered registration (VAT number).
-        vendor_name: Vendor name used in prior facts.
-
-    Returns:
-        Number of facts updated.
+    Registered: the registration key plus the vendor keys of the identity that
+    carries that registration. Without a registration: the name-hash key.
     """
-    old_key = make_vendor_key(None, vendor_name)
-    new_key = make_vendor_key(registration, None)
-    if not old_key or not new_key or old_key == new_key:
-        return 0
+    if not registration:
+        key = make_vendor_key(None, vendor_name)
+        return [key] if key else []
+    keys = [k for k in (make_vendor_key(registration, None),) if k]
+    try:
+        from alibi.identities.matching import find_vendor_identity
 
-    count = v2_store.backfill_vendor_keys(db, old_key, new_key)
-    if count > 0:
-        logger.info(
-            f"Backfilled vendor_key: {old_key} → {new_key} " f"({count} facts updated)"
-        )
-    return count
+        identity = find_vendor_identity(db, registration=registration)
+        for m in (identity or {}).get("members", []):
+            if m["member_type"] == "vendor_key" and m["value"] not in keys:
+                keys.append(m["value"])
+    except Exception as e:
+        logger.debug(f"Vendor keys lookup skipped: {e}")
+    return keys
+
+
+def _flag_registration_lookalike(
+    db: DatabaseManager, extracted: dict[str, Any]
+) -> None:
+    """Flag a misread Cypriot registration that a held one explains.
+
+    A Cypriot-shaped number failing its check letter (or missing it) that is one
+    OCR-confusable digit from a registration a vendor identity already holds:
+    the document is marked for review and the suggestion logged. The number is
+    never rewritten (digits and names are evidence; the owner decides).
+    """
+    from alibi.identities.matching import find_registered_lookalike
+
+    for field_name in ("vendor_vat", "vendor_tax_id"):
+        value = (extracted.get(field_name) or "").strip()
+        if not value:
+            continue
+        try:
+            suggestion = find_registered_lookalike(db, value)
+        except Exception as e:
+            logger.debug(f"Registration lookalike check skipped: {e}")
+            return
+        if suggestion:
+            logger.warning(
+                "Registration %r fails its check letter; %s is held by a known "
+                "vendor (one misread digit?) - flagged for review",
+                value,
+                suggestion,
+            )
+            extracted["_cv_needs_review"] = True
+            extracted["_registration_lookalike"] = suggestion
+            return
 
 
 def apply_historical_corrections(
@@ -404,6 +456,12 @@ def apply_historical_corrections(
     Returns:
         HistoricalResult with all corrections made.
     """
+    registration = (
+        extracted.get("vendor_vat") or extracted.get("vendor_tax_id") or ""
+    ).strip()
+    if registration:
+        _flag_registration_lookalike(db, extracted)
+
     result = check_vendor_identity(db, extracted)
 
     # OCR spell correction via identity database (before vendor name is used)
@@ -442,23 +500,22 @@ def apply_historical_corrections(
                 f"(reason={correction.reason}, confidence={correction.confidence:.2f})"
             )
 
-    # Backfill vendor_key when a registration is first discovered
-    registration = (
-        extracted.get("vendor_vat") or extracted.get("vendor_tax_id") or ""
-    ).strip()
-    if registration and result.vendor_identified:
-        # Check if this registration is new (not yet in any vendor atom)
-        known_by_reg = v2_store.get_known_vendor_names(db, registration)
-        if not known_by_reg:
-            backfill_vendor_key(db, registration, vendor_name)
+    # A registration the document prints is identity; a name match is not. The
+    # facts of a vendor known only by name keep their name-hash vendor_key until
+    # their own document prints a registration (or the owner links the label).
+    vendor_keys = _vendor_keys(db, registration, vendor_name)
 
-    # Check and enrich vendor details
-    detail_corrections = check_vendor_details(db, extracted, vendor_name)
-    for correction in detail_corrections:
-        extracted[correction.field] = correction.suggested
-        logger.info(
-            f"Historical: {correction.field} enriched → '{correction.suggested}'"
-        )
+    # What history knows about the vendor, apart from what the document prints:
+    # atoms, the YAML and the identity details must reflect the document.
+    detail_corrections = check_vendor_details(db, extracted, vendor_name, vendor_keys)
+    if detail_corrections:
+        enriched = extracted.setdefault("_enriched", {})
+        for correction in detail_corrections:
+            enriched[correction.field] = correction.suggested
+            logger.info(
+                f"Historical: {correction.field} known from history "
+                f"→ '{correction.suggested}' (not written to the document)"
+            )
     result.corrections.extend(detail_corrections)
 
     # Check product name consistency
@@ -467,7 +524,9 @@ def apply_historical_corrections(
     if preserve_item_names:
         product_corrections = []
     else:
-        product_corrections = check_product_names(db, extracted, vendor_name)
+        product_corrections = check_product_names(
+            db, extracted, vendor_name, vendor_keys
+        )
     products_matched = 0
 
     for correction in product_corrections:
@@ -487,16 +546,18 @@ def apply_historical_corrections(
     result.products_matched = products_matched
     result.corrections.extend(product_corrections)
 
-    # OCR spell correction for item names via identity + product_cache
+    # OCR spell correction for item names via this vendor's item identities
     if not preserve_item_names:
+        from alibi.identities.matching import suggest_item_correction
+
         for i, item in enumerate(line_items):
             item_name = (item.get("name") or "").strip()
-            if not item_name or len(item_name) < 3:
+            if not item_name or len(item_name) < 3 or item.get("confirmed"):
                 continue
 
-            from alibi.identities.matching import suggest_item_correction
-
-            corrected = suggest_item_correction(db, item_name)
+            corrected = suggest_item_correction(
+                db, item_name, vendor_name=vendor_name, vendor_keys=vendor_keys
+            )
             if corrected and corrected != item_name:
                 line_items[i]["name"] = corrected
                 result.corrections.append(
@@ -524,6 +585,7 @@ def apply_historical_corrections(
             vendor_key=make_vendor_key(registration, None) if registration else None,
             vat_number=extracted.get("vendor_vat"),
             tax_id=extracted.get("vendor_tax_id"),
+            legal_name=(extracted.get("vendor_legal_name") or "").strip() or None,
             source="historical",
         )
     except Exception as e:

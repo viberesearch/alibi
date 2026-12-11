@@ -10,6 +10,11 @@ from pathlib import Path
 import pytest
 
 from alibi.db.models import FieldType, TaxType, UnitType
+from alibi.normalizers.vendors import (
+    is_generic_legal_name,
+    sole_trader_names_match,
+    strip_sole_trader_prefix,
+)
 from alibi.normalizers import (
     calculate_tax,
     convert_unit,
@@ -706,6 +711,7 @@ class TestIsPaymentIntermediary:
         assert is_payment_intermediary("JGC PAYMENT SYSTEMS")  # OCR variant
         assert is_payment_intermediary("P3T PAYMENT SOLUTIONS")
         assert is_payment_intermediary("ATM ERB 2183 050226")
+        assert is_payment_intermediary("БСПБ")
 
     def test_real_merchants_not_flagged(self):
         from alibi.normalizers.vendors import is_payment_intermediary
@@ -732,3 +738,221 @@ class TestCleanRegistration:
 
         assert clean_registration(" CY10370773Q ") == "CY10370773Q"
         assert clean_registration("103055400K") == "103055400K"
+
+
+class TestSoleTraderNamesMatch:
+    """Sole trader written with initials on one document and in full on another."""
+
+    @pytest.mark.parametrize(
+        "a,b",
+        [
+            ("ИП Иванов П.С.", "ИП Иванов Пётр Сергеевич"),
+            ("ИП Иванов П. С.", "ИП Иванов Пётр Сергеевич"),
+            ("ИП Иванов П.", "ИП Иванов Пётр Сергеевич"),
+            ("ИП П.С. Иванов", "ИП Иванов Пётр Сергеевич"),
+            ("ип иванов п.с.", "ИП Иванов Пётр Сергеевич"),
+            ("ИП Иванов Пётр Сергеевич", "ИП Иванов Пётр Сергеевич"),
+        ],
+    )
+    def test_same_person(self, a: str, b: str) -> None:
+        assert sole_trader_names_match(a, b)
+        assert sole_trader_names_match(b, a)
+
+    @pytest.mark.parametrize(
+        "a,b",
+        [
+            ("ИП Иванов А.С.", "ИП Иванов Пётр Сергеевич"),  # other initial
+            ("ИП Иванов Пётр Сергеевич", "ИП Иванов Павел Сергеевич"),  # other name
+            ("ИП Петров П.С.", "ИП Иванов Пётр Сергеевич"),  # other surname
+            ("Иванов П.С.", "Иванов Пётр Сергеевич"),  # no sole-trader marker
+            ("ИП Иванов", "ИП Иванов Пётр"),  # bare surname is not enough
+            ("ИП Иванов П.С.", None),
+        ],
+    )
+    def test_different_person(self, a: str, b: str | None) -> None:
+        assert not sole_trader_names_match(a, b)
+
+    def test_strip_prefix(self) -> None:
+        assert strip_sole_trader_prefix("ИП Иванов П.С.") == "Иванов П.С."
+        assert strip_sole_trader_prefix("Ипподром") == "Ипподром"
+
+
+class TestIsGenericLegalName:
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "ООО",
+            "ИП",
+            "ТОО",
+            "LTD",
+            "Ltd.",
+            "ООО «Ко»",
+            "",
+            "ООО Торговый дом",
+            "ООО Магазин",
+            'ООО "Продукты"',
+            "Supermarket Ltd",
+            "Mini Market",
+            "Trading Co",
+        ],
+    )
+    def test_generic(self, name: str) -> None:
+        assert is_generic_legal_name(name)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            'ООО "Василёк"',
+            "ИП Тестовые Пельмени",
+            "ИП Иванов П.С.",
+            "Alpha Market",
+            'ТОО "Торговый дом Бета"',
+        ],
+    )
+    def test_distinctive(self, name: str) -> None:
+        assert not is_generic_legal_name(name)
+
+
+class TestRegistrationChecksum:
+    @pytest.mark.parametrize(
+        "value",
+        ["0099123457", "0099123425", "500123456750", "123456789013", "RU0099123457"],
+    )
+    def test_valid(self, value: str) -> None:
+        from alibi.normalizers.tax_ids import registration_checksum_valid
+
+        assert registration_checksum_valid(value) is True
+
+    @pytest.mark.parametrize("value", ["0099123454", "0779123457", "123456789012"])
+    def test_invalid(self, value: str) -> None:
+        from alibi.normalizers.tax_ids import registration_checksum_valid
+
+        assert registration_checksum_valid(value) is False
+
+    @pytest.mark.parametrize("value", ["10355430K", "CY10370773Q", "12345", ""])
+    def test_unknown_format(self, value: str) -> None:
+        from alibi.normalizers.tax_ids import registration_checksum_valid
+
+        assert registration_checksum_valid(value) is None
+
+
+class TestEuVatValid:
+    def test_cyprus_check_letter(self) -> None:
+        from alibi.normalizers.tax_ids import eu_vat_valid
+
+        assert eu_vat_valid("CY10431313S") is True
+        assert eu_vat_valid("10180201N") is True  # bare, Cypriot shape
+        assert eu_vat_valid("CY10431312S") is False  # one digit misread
+        assert eu_vat_valid("CY1043131S") is False  # one digit dropped
+
+    def test_other_formats(self) -> None:
+        from alibi.normalizers.tax_ids import eu_vat_country, eu_vat_valid
+
+        assert eu_vat_valid("DE123456789") is True
+        assert eu_vat_valid("DE12345678") is False
+        assert eu_vat_valid("7701234567") is None  # no EU prefix
+        assert eu_vat_country("EL800799211") == "GR"
+        assert eu_vat_valid("EL800799212") is False  # AFM check digit
+        assert eu_vat_valid("EL123456789") is False  # shape fits, check digit fails
+        assert eu_vat_country("10027397Z") == "CY"  # bare, valid check letter
+        assert eu_vat_country("10027397A") is None  # bare, wrong letter
+
+
+class TestCyRegistrationCandidates:
+    def test_misread_digit_gives_the_valid_neighbour(self) -> None:
+        from alibi.normalizers.tax_ids import cy_registration_candidates
+
+        assert cy_registration_candidates("16154482N") == ["10154482N"]
+        assert cy_registration_candidates("CY 16154482 N") == ["10154482N"]
+
+    def test_valid_number_has_no_candidates(self) -> None:
+        from alibi.normalizers.tax_ids import cy_registration_candidates
+
+        assert cy_registration_candidates("10154482N") == []
+        assert cy_registration_candidates("CY10431313S") == []
+
+    def test_other_shapes_and_unreachable_numbers(self) -> None:
+        from alibi.normalizers.tax_ids import cy_registration_candidates
+
+        assert cy_registration_candidates("DE123456789") == []
+        assert cy_registration_candidates("1234567") == []
+        assert cy_registration_candidates(None) == []
+        assert cy_registration_candidates("22222222A") == []  # no confusable digit
+
+    def test_lost_letter_lists_every_neighbour_with_its_letter(self) -> None:
+        from alibi.normalizers.tax_ids import cy_registration_candidates
+
+        found = cy_registration_candidates("16154482")
+        assert "10154482N" in found
+        assert all(len(c) == 9 for c in found)
+
+
+class TestFoldMixedScriptTokens:
+    def test_greek_word_with_latin_and_cyrillic_lookalikes(self) -> None:
+        from alibi.normalizers.scripts import fold_mixed_script_tokens
+
+        assert (
+            fold_mixed_script_tokens(
+                "4 AKARNANIAS, LIMASSOL, KY\u03a0\u0420\u041e\u03a3"
+            )
+            == "4 AKARNANIAS, LIMASSOL, \u039a\u03a5\u03a0\u03a1\u039f\u03a3"
+        )
+        assert fold_mixed_script_tokens("Z\u043e\u0440\u03c0\u03b1\u03c2") == (
+            "\u0396\u03bf\u03c1\u03c0\u03b1\u03c2"
+        )
+
+    def test_cyrillic_word_with_a_latin_letter(self) -> None:
+        from alibi.normalizers.scripts import fold_mixed_script_tokens
+
+        assert fold_mixed_script_tokens(
+            "T\u0432\u0435\u0440\u0441\u043a\u0430\u044f 5"
+        ) == ("\u0422\u0432\u0435\u0440\u0441\u043a\u0430\u044f 5")
+
+    def test_greek_line_keeps_a_mixed_word_greek(self) -> None:
+        from alibi.normalizers.scripts import fold_mixed_script_tokens
+
+        # Greek K, Cyrillic U and R, Latin P, O, Y in a Greek address
+        mixed = "\u03a3\u03a0\u03a5\u03a1\u039f\u03a5 \u039a\u0423\u0420POY"
+        assert fold_mixed_script_tokens(mixed) == (
+            "\u03a3\u03a0\u03a5\u03a1\u039f\u03a5 \u039a\u03a5\u03a1\u03a1\u039f\u03a5"
+        )
+
+    def test_single_script_words_never_change(self) -> None:
+        from alibi.normalizers.scripts import fold_mixed_script_tokens
+
+        for text in (
+            "\u041e\u041e\u041e \u0420\u043e\u0433\u0430",
+            "CAF\u00c9",
+            "\u042f\u043d\u0434\u0435\u043a\u0441 Go",
+            "\u0391\u039b\u03a6\u0391\u039c\u0395\u0393\u0391 ALPHAMEGA",
+        ):
+            assert fold_mixed_script_tokens(text) == text
+
+    def test_unfoldable_or_ambiguous_words_are_left_alone(self) -> None:
+        from alibi.normalizers.scripts import fold_mixed_script_tokens
+
+        # no single script holds every letter
+        assert fold_mixed_script_tokens("\u0425\u0430\u0442z\u043d\u03c9n") == (
+            "\u0425\u0430\u0442z\u043d\u03c9n"
+        )
+        # two scripts hold it equally well, nothing around to decide
+        assert fold_mixed_script_tokens("A\u03b1") == "A\u03b1"
+        assert fold_mixed_script_tokens("") == ""
+        assert fold_mixed_script_tokens(None) == ""
+
+
+class TestAfmCheckDigit:
+    def test_afm_check_digit(self) -> None:
+        from alibi.normalizers.tax_ids import afm_valid
+
+        assert afm_valid("800799211") is True
+        assert afm_valid("800799212") is False  # last digit misread
+        assert afm_valid("000000000") is False
+        assert afm_valid("80079921") is False  # eight digits
+        assert afm_valid(None) is False
+
+    def test_nine_digit_ids_of_other_countries_are_not_checked_as_afm(self) -> None:
+        from alibi.normalizers.tax_ids import eu_vat_valid
+
+        assert eu_vat_valid("DE800799212") is True  # German shape, no AFM rule
+        assert eu_vat_valid("800799212") is None  # bare: unknown country

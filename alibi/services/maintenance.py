@@ -5,6 +5,14 @@ through the standard service layer interface.
 """
 
 from alibi.db.connection import DatabaseManager
+from alibi.processing.legacy_jurisdiction import (
+    LegacyJurisdictionReport,
+    rederive_legacy_jurisdiction as _rederive_legacy_jurisdiction,
+)
+from alibi.processing.trip_context import (
+    TripContextReport,
+    reapply_trip_context as _reapply_trip_context,
+)
 from alibi.maintenance.learning_aggregation import (
     DataQualityReport,
     MaintenanceReport,
@@ -80,3 +88,29 @@ def fix_data_quality(
         details=(r1.details or []) + (r2.details or []),
     )
     return combined
+
+
+def reapply_trip_context(
+    db: DatabaseManager, *, dry_run: bool = False
+) -> TripContextReport:
+    """Re-apply trip context to documents with a weak or missing country basis.
+
+    Run after a batch: the first documents of a trip are ingested before their
+    neighbours exist. Never overrides fiscal_qr, document, manual or trip bases.
+    With ``dry_run=True`` the report is computed but nothing is written.
+    """
+    return _reapply_trip_context(db, dry_run=dry_run)
+
+
+def rederive_legacy_jurisdiction(
+    db: DatabaseManager, *, dry_run: bool = False
+) -> LegacyJurisdictionReport:
+    """Re-derive the country of documents stored before ``country_basis`` existed.
+
+    Runs the current jurisdiction rules over each such document: a country with
+    document evidence gets its basis (and currency, if the country changed), a
+    country the rules no longer support is replaced or cleared. Never touches a
+    document with a basis. Run before ``reapply_trip_context``. With
+    ``dry_run=True`` the report is computed but nothing is written.
+    """
+    return _rederive_legacy_jurisdiction(db, dry_run=dry_run)

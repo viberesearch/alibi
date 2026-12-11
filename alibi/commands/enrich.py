@@ -456,6 +456,11 @@ def enrich_apply_name_merges(proposal_file: str) -> None:
         f"({result.rewritten_rows} fact_item row(s)); "
         f"rebuilt item_stars: {result.rebuilt_stars} rows.[/green]"
     )
+    if result.skipped_confirmed:
+        console.print(
+            f"[yellow]{result.skipped_confirmed} owner-confirmed row(s) kept "
+            f"their comparable_name.[/yellow]"
+        )
 
     log = {
         "applied_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -686,6 +691,15 @@ def enrich_apply_coherence_fixes(findings_file: str) -> None:
         f"{result.propagated_rows} same-name sibling row(s); "
         f"rebuilt item_stars: {result.rebuilt_stars} rows.[/green]"
     )
+    if result.yaml is None:
+        console.print("[red]The fixes were not written to the YAMLs (see log).[/red]")
+    else:
+        console.print(
+            f"YAML: {len(result.yaml.written)} row(s) written to "
+            f"{result.yaml.files} file(s); {len(result.yaml.skipped)} not written."
+        )
+        for item_id, reason in result.yaml.skipped[:20]:
+            console.print(f"  [yellow]{item_id[:8]}[/yellow]: {reason}")
 
 
 @enrich.command("comparable-prices")
@@ -860,7 +874,7 @@ def enrich_cascade(limit: int) -> None:
         return
 
     rows = db.fetchall(
-        "SELECT id, barcode FROM fact_items "
+        "SELECT id, barcode FROM reliable_fact_items "
         "WHERE barcode IS NOT NULL AND barcode != '' "
         "AND (brand IS NULL OR brand = '' "
         "     OR category IS NULL OR category = '') "
@@ -1744,7 +1758,9 @@ def _run_recollapse_only(
 @click.option(
     "--no-yaml-sync",
     is_flag=True,
-    help="Do not write richer items back to the YAML SSOT on apply.",
+    help="Do not write richer items back to the YAML SSOT on apply. Refused "
+    "for a document with confirmed or removed lines; the YAML then differs "
+    "from the DB and is reported.",
 )
 @click.option(
     "--recollapse-only",
@@ -1867,11 +1883,23 @@ def enrich_reextract(
             if res.would_change:
                 improved += 1
 
-        if res.would_change or res.applied:
-            note = "applied" if apply else "would improve"
+        carried = sum(d.confirmed_carried for d in res.documents)
+        lost = [n for d in res.documents for n in d.confirmed_lost]
+        skips = [d.skipped for d in res.documents if d.skipped]
+        if res.applied:
+            note = "applied"
+        elif res.would_change and not apply:
+            note = "would improve"
         else:
-            skips = [d.skipped for d in res.documents if d.skipped]
             note = "; ".join(skips) if skips else "no change"
+        if res.applied and skips:
+            note += "; " + "; ".join(skips)
+        if carried or lost:
+            note += f"; confirmed/removed lines carried {carried}"
+            if lost:
+                note += f", LOST {len(lost)}: " + ", ".join(lost[:5])
+        if res.unsynced:
+            note += f"; YAML NOT synced for {len(res.unsynced)} document(s)"
         table.add_row(fid[:8], res.vendor or "?", items, cov, kept, note)
 
     console.print(table)

@@ -55,6 +55,7 @@ def resolve_product(
     item_name: str,
     vendor_key: str | None = None,
     threshold: float = _FUZZY_THRESHOLD,
+    exclude_item_id: str | None = None,
 ) -> ProductMatch | None:
     """Resolve an item name against known enriched products.
 
@@ -66,6 +67,10 @@ def resolve_product(
         item_name: Raw item name from extraction.
         vendor_key: Optional vendor_key for same-vendor preference.
         threshold: Minimum similarity score (default 0.80).
+        exclude_item_id: A fact_item that must not match itself. The index
+            holds every item with a brand or category, so an item being
+            resolved would otherwise be its own exact match (similarity 1.0)
+            and "learn" its own values.
 
     Returns:
         ProductMatch if a match is found above threshold, else None.
@@ -79,10 +84,10 @@ def resolve_product(
 
     # Try FTS5-accelerated path first
     if _fts5_available(db):
-        return _resolve_via_fts5(db, normalized, vendor_key, threshold)
+        return _resolve_via_fts5(db, normalized, vendor_key, threshold, exclude_item_id)
 
     # Fallback: full scan (for DBs without FTS5 migration)
-    candidates = _get_enriched_candidates(db)
+    candidates = _get_enriched_candidates(db, exclude_item_id)
     if not candidates:
         return None
 
@@ -159,7 +164,7 @@ def rebuild_product_fts(db: DatabaseManager) -> int:
         "vendor_key, unit_quantity, unit) "
         "SELECT fi.id, fi.name, fi.name_normalized, fi.brand, fi.category, "
         "f.vendor_key, fi.unit_quantity, fi.unit "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE (fi.brand IS NOT NULL AND fi.brand != '') "
         "   OR (fi.category IS NOT NULL AND fi.category != '')"
@@ -192,10 +197,11 @@ def _resolve_via_fts5(
     normalized: str,
     vendor_key: str | None,
     threshold: float,
+    exclude_item_id: str | None = None,
 ) -> ProductMatch | None:
     """Resolve using FTS5 for candidate retrieval."""
     # Phase 1: AND prefix query (narrow)
-    candidates = _get_fts_candidates(db, normalized)
+    candidates = _get_fts_candidates(db, normalized, exclude_item_id)
     if candidates:
         exact = _find_exact_match(normalized, candidates, vendor_key)
         if exact:
@@ -205,7 +211,7 @@ def _resolve_via_fts5(
             return match
 
     # Phase 2: OR prefix query (broad fallback)
-    broad = _get_fts_candidates_broad(db, normalized)
+    broad = _get_fts_candidates_broad(db, normalized, exclude_item_id)
     if broad:
         exact = _find_exact_match(normalized, broad, vendor_key)
         if exact:
@@ -215,7 +221,9 @@ def _resolve_via_fts5(
     return None
 
 
-def _get_fts_candidates(db: DatabaseManager, normalized: str) -> list[_Candidate]:
+def _get_fts_candidates(
+    db: DatabaseManager, normalized: str, exclude_item_id: str | None = None
+) -> list[_Candidate]:
     """Get candidates via FTS5 AND prefix search.
 
     Tokenizes the query, adds * suffix to each token for prefix matching.
@@ -241,10 +249,12 @@ def _get_fts_candidates(db: DatabaseManager, normalized: str) -> list[_Candidate
         logger.debug("FTS5 AND query failed: %s", e)
         return []
 
-    return _rows_to_candidates(rows)
+    return _rows_to_candidates(rows, exclude_item_id)
 
 
-def _get_fts_candidates_broad(db: DatabaseManager, normalized: str) -> list[_Candidate]:
+def _get_fts_candidates_broad(
+    db: DatabaseManager, normalized: str, exclude_item_id: str | None = None
+) -> list[_Candidate]:
     """Broader FTS5 search using individual tokens with OR.
 
     Used when AND prefix query returns too few results.
@@ -268,33 +278,57 @@ def _get_fts_candidates_broad(db: DatabaseManager, normalized: str) -> list[_Can
         logger.debug("FTS5 OR query failed: %s", e)
         return []
 
-    return _rows_to_candidates(rows)
+    return _rows_to_candidates(rows, exclude_item_id)
 
 
-def _rows_to_candidates(rows: list[Any]) -> list[_Candidate]:
+def _rows_to_candidates(
+    rows: list[Any], exclude_item_id: str | None = None
+) -> list[_Candidate]:
     """Convert FTS5 result rows to deduplicated _Candidate list."""
-    seen: set[tuple[str, str | None]] = set()
+    seen: dict[tuple[str, str | None], int] = {}
     candidates: list[_Candidate] = []
     for row in rows:
+        if exclude_item_id and row["item_id"] == exclude_item_id:
+            continue
         raw_name = row["name"] or ""
         norm = _normalize(raw_name)
         key = (norm, row["vendor_key"])
-        if not norm or key in seen:
+        if not norm:
             continue
-        seen.add(key)
         uq = row["unit_quantity"]
-        candidates.append(
-            _Candidate(
-                name=raw_name,
-                normalized=norm,
-                brand=row["brand"],
-                category=row["category"],
-                vendor_key=row["vendor_key"],
-                unit_quantity=float(uq) if uq is not None else None,
-                unit=row["unit"],
-            )
+        cand = _Candidate(
+            name=raw_name,
+            normalized=norm,
+            brand=row["brand"],
+            category=row["category"],
+            vendor_key=row["vendor_key"],
+            unit_quantity=float(uq) if uq is not None else None,
+            unit=row["unit"],
         )
+        _keep_richer(candidates, seen, key, cand)
     return candidates
+
+
+def _keep_richer(
+    candidates: list[_Candidate],
+    seen: dict[tuple[str, str | None], int],
+    key: tuple[str, str | None],
+    cand: _Candidate,
+) -> None:
+    """Add ``cand``, or let it replace the earlier row of the same product.
+
+    Rows of one (name, vendor) are one product. The first row stays unless
+    the new one carries a brand or category the first lacks: a branded row
+    must not be hidden behind an unbranded copy of the same name.
+    """
+    at = seen.get(key)
+    if at is None:
+        seen[key] = len(candidates)
+        candidates.append(cand)
+        return
+    old = candidates[at]
+    if (bool(cand.brand), bool(cand.category)) > (bool(old.brand), bool(old.category)):
+        candidates[at] = cand
 
 
 def _batch_via_fts5(
@@ -356,7 +390,9 @@ def _normalize(name: str) -> str:
     return s.strip()
 
 
-def _get_enriched_candidates(db: DatabaseManager) -> list[_Candidate]:
+def _get_enriched_candidates(
+    db: DatabaseManager, exclude_item_id: str | None = None
+) -> list[_Candidate]:
     """Load fact_items that have brand or category populated.
 
     Groups by normalized name to deduplicate (same product from
@@ -365,8 +401,9 @@ def _get_enriched_candidates(db: DatabaseManager) -> list[_Candidate]:
     Used as fallback when FTS5 is not available.
     """
     rows = db.fetchall(
-        "SELECT fi.name, fi.brand, fi.category, f.vendor_key, fi.unit_quantity, fi.unit "
-        "FROM fact_items fi "
+        "SELECT fi.id, fi.name, fi.brand, fi.category, f.vendor_key, "
+        "fi.unit_quantity, fi.unit "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE (fi.brand IS NOT NULL AND fi.brand != '') "
         "   OR (fi.category IS NOT NULL AND fi.category != '') "
@@ -375,27 +412,27 @@ def _get_enriched_candidates(db: DatabaseManager) -> list[_Candidate]:
 
     # Deduplicate by (normalized name, vendor_key) — keep first (most recent)
     # Separate vendor_key allows same product from different vendors
-    seen: set[tuple[str, str | None]] = set()
+    seen: dict[tuple[str, str | None], int] = {}
     candidates: list[_Candidate] = []
     for row in rows:
+        if exclude_item_id and row["id"] == exclude_item_id:
+            continue
         raw_name = row["name"] or ""
         norm = _normalize(raw_name)
         key = (norm, row["vendor_key"])
-        if not norm or key in seen:
+        if not norm:
             continue
-        seen.add(key)
         uq = row["unit_quantity"]
-        candidates.append(
-            _Candidate(
-                name=raw_name,
-                normalized=norm,
-                brand=row["brand"],
-                category=row["category"],
-                vendor_key=row["vendor_key"],
-                unit_quantity=float(uq) if uq is not None else None,
-                unit=row["unit"],
-            )
+        cand = _Candidate(
+            name=raw_name,
+            normalized=norm,
+            brand=row["brand"],
+            category=row["category"],
+            vendor_key=row["vendor_key"],
+            unit_quantity=float(uq) if uq is not None else None,
+            unit=row["unit"],
         )
+        _keep_richer(candidates, seen, key, cand)
 
     return candidates
 

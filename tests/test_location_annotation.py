@@ -256,3 +256,103 @@ class TestLocationScore:
         assert _location_score(34.77, 32.42, None, None) == Decimal("0")
         assert _location_score(None, None, 34.77, 32.42) == Decimal("0")
         assert _location_score(None, None, None, None) == Decimal("0")
+
+
+# ---------------------------------------------------------------------------
+# Geocoding a place-only link (Google Geocoding API, mocked)
+# ---------------------------------------------------------------------------
+
+
+class _Resp:
+    def __init__(self, payload: dict) -> None:
+        import io
+        import json
+
+        self._buf = io.BytesIO(json.dumps(payload).encode())
+
+    def read(self, *a):
+        return self._buf.read(*a)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+_PLACE_URL = (
+    "https://www.google.com/maps?q=Sample+Cafe,+Harbour+Road+3,+Seaside+4046"
+    "&ftid=0x1:0x2"
+)
+_OK = {
+    "status": "OK",
+    "results": [
+        {
+            "geometry": {
+                "location": {"lat": 34.7, "lng": 33.1},
+                "location_type": "ROOFTOP",
+            },
+            "place_id": "pid-1",
+            "formatted_address": "Harbour Road 3, Seaside",
+        }
+    ],
+}
+
+
+class TestGeocodePlaceLinks:
+    @pytest.fixture
+    def enabled(self, monkeypatch):
+        from alibi.config import reset_config
+
+        monkeypatch.setenv("ALIBI_GEOCODE_ENABLED", "true")
+        monkeypatch.setenv("ALIBI_MAPS_API_KEY", "test-key")
+        reset_config()
+        yield
+        reset_config()
+
+    def test_place_only_link_gets_coordinates(self, db, enabled):
+        _insert_fact(db)
+        with patch("urllib.request.urlopen", return_value=_Resp(_OK)) as call:
+            result = svc.set_fact_location(db, "fact-1", _PLACE_URL)
+        assert (result["lat"], result["lng"]) == (34.7, 33.1)
+        sent = call.call_args[0][0]
+        assert "Sample+Cafe" in sent and "key=test-key" in sent
+        loc = svc.get_fact_location(db, "fact-1")
+        assert (loc["lat"], loc["lng"]) == (34.7, 33.1)
+        meta = db.fetchone("SELECT metadata FROM annotations")["metadata"]
+        assert '"coords_source": "google_geocoding"' in meta
+        assert '"location_type": "ROOFTOP"' in meta
+
+    def test_link_with_coordinates_is_not_geocoded(self, db, enabled):
+        _insert_fact(db)
+        url = "https://www.google.com/maps/place/Test+Shop/@34.7724,32.4218,17z"
+        with patch("urllib.request.urlopen") as call:
+            svc.set_fact_location(db, "fact-1", url)
+        call.assert_not_called()
+
+    def test_off_by_default(self, db):
+        _insert_fact(db)
+        with patch("urllib.request.urlopen") as call:
+            result = svc.set_fact_location(db, "fact-1", _PLACE_URL)
+        call.assert_not_called()
+        assert result["lat"] is None
+
+    def test_denied_key_keeps_the_place_without_coordinates(self, db, enabled):
+        _insert_fact(db)
+        denied = {"status": "REQUEST_DENIED", "error_message": "not authorized"}
+        with patch("urllib.request.urlopen", return_value=_Resp(denied)):
+            result = svc.set_fact_location(db, "fact-1", _PLACE_URL)
+        assert result is not None and result["lat"] is None
+
+    def test_backfill_fills_stored_place_only_locations(self, db, enabled):
+        _insert_fact(db)
+        from alibi.config import reset_config
+
+        with patch.dict("os.environ", {"ALIBI_GEOCODE_ENABLED": "false"}):
+            reset_config()
+            svc.set_fact_location(db, "fact-1", _PLACE_URL)  # stored without coords
+        reset_config()
+        with patch("urllib.request.urlopen", return_value=_Resp(_OK)):
+            counts = svc.fill_missing_location_coordinates(db)
+        assert counts == {"missing": 1, "filled": 1, "not_found": 0}
+        assert svc.get_fact_location(db, "fact-1")["lat"] == 34.7

@@ -106,6 +106,9 @@ class ApplyResult:
 
     rewrites: list[RewriteRecord]
     rebuilt_stars: int
+    # Rows of a merged name left as they were because a person confirmed them
+    # (their YAML ``confirmed`` list would otherwise revert on re-ingest).
+    skipped_confirmed: int = 0
 
     @property
     def rewritten_rows(self) -> int:
@@ -163,7 +166,7 @@ def _gather_name_stats(db: DatabaseManager, examples: int) -> list[NameStat]:
         "       COUNT(*) AS cnt, "
         "       GROUP_CONCAT(DISTINCT name) AS raw_names, "
         "       GROUP_CONCAT(DISTINCT category) AS cats "
-        "FROM fact_items "
+        "FROM reliable_fact_items "
         "WHERE comparable_name IS NOT NULL AND comparable_name != '' "
         "GROUP BY comparable_name, COALESCE(comparable_unit, '')"
     )
@@ -406,21 +409,44 @@ def apply_name_merges(db: DatabaseManager, clusters: list[MergeCluster]) -> Appl
     ``item_stars`` analytics mirror is rebuilt at the end so the surfaces never
     read stale buckets. Caller is responsible for backing up the DB first.
     """
+    from alibi.services.correction import record_item_changes
     from alibi.services.item_stars import rebuild_item_stars
 
     rewrites: list[RewriteRecord] = []
+    skipped_confirmed = 0
     for cluster in clusters:
         for member in cluster.members:
             if member.name == cluster.canonical:
                 continue
-            with db.transaction() as cur:
-                cur.execute(
-                    "UPDATE fact_items SET comparable_name = ? "
-                    "WHERE comparable_name = ? "
-                    "AND COALESCE(comparable_unit, '') = ?",
-                    (cluster.canonical, member.name, cluster.comparable_unit),
+            members = db.fetchall(
+                "SELECT id, enrichment_source FROM reliable_fact_items "
+                "WHERE comparable_name = ? AND COALESCE(comparable_unit, '') = ?",
+                (member.name, cluster.comparable_unit),
+            )
+            skipped_confirmed += sum(
+                1 for r in members if r["enrichment_source"] == "user_confirmed"
+            )
+            ids = [
+                r["id"] for r in members if r["enrichment_source"] != "user_confirmed"
+            ]
+            rows = 0
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
+                with db.transaction() as cur:
+                    cur.execute(
+                        "UPDATE fact_items SET comparable_name = ? "  # nosec B608
+                        f"WHERE id IN ({marks})",
+                        (cluster.canonical, *chunk),
+                    )
+                    rows += cur.rowcount
+            for item_id in ids:
+                record_item_changes(
+                    db,
+                    item_id,
+                    {"comparable_name": member.name},
+                    {"comparable_name": cluster.canonical},
                 )
-                rows = cur.rowcount
             if rows:
                 rewrites.append(
                     RewriteRecord(
@@ -439,4 +465,6 @@ def apply_name_merges(db: DatabaseManager, clusters: list[MergeCluster]) -> Appl
                 )
 
     rebuilt = rebuild_item_stars(db)
-    return ApplyResult(rewrites=rewrites, rebuilt_stars=rebuilt)
+    return ApplyResult(
+        rewrites=rewrites, rebuilt_stars=rebuilt, skipped_confirmed=skipped_confirmed
+    )

@@ -890,7 +890,7 @@ class TestSuggestVendorCorrection:
 
 
 class TestSuggestItemCorrection:
-    """Tests for OCR spell correction of item names via identity database."""
+    """OCR respelling of item names: vendor-scoped and one-word typo only."""
 
     @pytest.fixture
     def db(self):
@@ -909,91 +909,209 @@ class TestSuggestItemCorrection:
         manager.close()
         os.unlink(db_path)
 
-    def _seed_item(self, db, canonical_name, name_members=None):
+    def _seed(self, db, vendor, item_names, registration=None, times=2):
+        """A vendor with ``times`` facts carrying ``item_names``, each an identity."""
         from alibi.identities import store
+        from tests.test_historical import _seed_vendor
 
-        identity_id = store.create_identity(db, "item", canonical_name)
-        store.add_member(db, identity_id, "name", canonical_name)
-        for name in name_members or []:
+        for _ in range(times):
+            _seed_vendor(
+                db,
+                vendor,
+                registration=registration,
+                items=[
+                    {"name": n, "quantity": 1, "total_price": 1.0} for n in item_names
+                ],
+            )
+        for name in item_names:
+            identity_id = store.create_identity(db, "item", name)
             store.add_member(db, identity_id, "name", name)
-        return identity_id
 
     def test_exact_match_returns_none(self, db):
         from alibi.identities.matching import suggest_item_correction
 
-        self._seed_item(db, "ΑΛΦΑΜΕΓΑ ΓΑΛΑ 1L", ["ALPHAMEGA MILK 1L"])
-        assert suggest_item_correction(db, "ALPHAMEGA MILK 1L") is None
+        self._seed(db, "Alphamega", ["ALPHAMEGA MILK 1L"])
+        assert (
+            suggest_item_correction(db, "ALPHAMEGA MILK 1L", vendor_name="Alphamega")
+            is None
+        )
 
-    def test_similar_name_corrected(self, db):
+    def test_one_word_typo_corrected(self, db):
         from alibi.identities.matching import suggest_item_correction
 
-        self._seed_item(db, "ALPHAMEGA MILK 1L", ["ALPHAMEGA MILK 1L"])
-        result = suggest_item_correction(db, "ALPHAMEGA MILX 1L")
-        assert result == "ALPHAMEGA MILK 1L"
+        self._seed(db, "Alphamega", ["ALPHAMEGA YOGHURT 1L"])
+        result = suggest_item_correction(
+            db, "ALPHAMEGA YOGHVRT 1L", vendor_name="Alphamega"
+        )
+        assert result == "ALPHAMEGA YOGHURT 1L"
 
-    def test_too_different_returns_none(self, db):
+    def test_two_edit_typo_in_long_word(self, db):
         from alibi.identities.matching import suggest_item_correction
 
-        self._seed_item(db, "Coca Cola 330ml", ["COCA COLA 330ML"])
-        assert suggest_item_correction(db, "ORGANIC BANANAS") is None
+        self._seed(db, "Nut House", ["KERRYGOLD UNSALTED"])
+        result = suggest_item_correction(
+            db, "KERFVGOLD UNSALTED", vendor_name="Nut House"
+        )
+        assert result == "KERRYGOLD UNSALTED"
 
-    def test_empty_db_returns_none(self, db):
+    def test_short_words_never_become_a_longer_product(self, db):
+        """CASH/HAZE/ALMO are printed names, not typos of CASHEW and co."""
         from alibi.identities.matching import suggest_item_correction
 
-        assert suggest_item_correction(db, "ALPHAMEGA MILX 1L") is None
+        self._seed(
+            db,
+            "Nut House",
+            ["ROASTED PLAIN CASHEW", "ROASTED PLAIN HAZELNUTS"],
+        )
+        for printed in (
+            "ROASTED PLAIN CASH",
+            "ROASTED PLAIN HAZE",
+            "ROASTED PLAIN ALMO",
+        ):
+            assert suggest_item_correction(db, printed, vendor_name="Nut House") is None
+
+    def test_match_under_another_vendor_is_ignored(self, db):
+        from alibi.identities.matching import suggest_item_correction
+
+        self._seed(db, "Other Shop", ["KERRYGOLD UNSALTED"])
+        self._seed(db, "Nut House", ["ALMOND MILK"])
+        assert (
+            suggest_item_correction(db, "KERFVGOLD UNSALTED", vendor_name="Nut House")
+            is None
+        )
+
+    def test_a_spelling_seen_once_is_no_target(self, db):
+        """One stray row may be the misread itself."""
+        from alibi.identities.matching import suggest_item_correction
+
+        self._seed(db, "Nut House", ["KERRYGOLD UNSALTED"], times=1)
+        assert (
+            suggest_item_correction(db, "KERFVGOLD UNSALTED", vendor_name="Nut House")
+            is None
+        )
+
+    def test_no_vendor_no_correction(self, db):
+        from alibi.identities.matching import suggest_item_correction
+
+        self._seed(db, "Nut House", ["KERRYGOLD UNSALTED"])
+        assert suggest_item_correction(db, "KERFVGOLD UNSALTED") is None
+
+    def test_registered_vendor_scope_is_its_key(self, db):
+        from alibi.identities.matching import suggest_item_correction
+
+        self._seed(db, "Shop", ["KERRYGOLD UNSALTED"], registration="CY11111111A")
+        assert (
+            suggest_item_correction(
+                db,
+                "KERFVGOLD UNSALTED",
+                vendor_name="Shop",
+                vendor_keys=["CY22222222B"],
+            )
+            is None
+        )
+        assert (
+            suggest_item_correction(
+                db,
+                "KERFVGOLD UNSALTED",
+                vendor_name="Shop",
+                vendor_keys=["CY11111111A"],
+            )
+            == "KERRYGOLD UNSALTED"
+        )
+
+    def test_price_text_and_digit_words_untouched(self, db):
+        from alibi.identities.matching import suggest_item_correction
+
+        self._seed(
+            db, "Shop", ["Qty:1,000 @ 1,29 each", "COCA COLA 330ML", "COCA COLA 1.5L"]
+        )
+        for printed in ("Qty:2,000 @ 2,20 each", "COCA COLA 320ML", "COCA COLA 1.0L"):
+            assert suggest_item_correction(db, printed, vendor_name="Shop") is None
+
+    def test_name_the_vendor_already_prints_is_kept(self, db):
+        from alibi.identities.matching import suggest_item_correction
+
+        self._seed(db, "Shop", ["BANANAS ORGANIC", "BANANAS ORGANIX"])
+        assert (
+            suggest_item_correction(db, "BANANAS ORGANIX", vendor_name="Shop") is None
+        )
 
     def test_short_name_returns_none(self, db):
         from alibi.identities.matching import suggest_item_correction
 
-        self._seed_item(db, "AB")
-        assert suggest_item_correction(db, "AC") is None
+        self._seed(db, "Shop", ["AB"])
+        assert suggest_item_correction(db, "AC", vendor_name="Shop") is None
 
-    def test_product_cache_correction(self, db):
-        """Product cache names are used for spell correction."""
-        import json
-
-        from alibi.identities.matching import suggest_item_correction
-
-        # No identity entries — only product_cache
-        db.execute(
-            "INSERT INTO product_cache (barcode, data, source) VALUES (?, ?, ?)",
-            (
-                "5201054025642",
-                json.dumps({"product_name": "Alphamega Full Fat Milk 1L"}),
-                "openfoodfacts",
-            ),
+    def test_distinct_neighbouring_product_is_not_a_misread(self, db):
+        """Plurals, pasta types and grammatical forms are other products."""
+        from alibi.identities.matching import (
+            is_item_typo_of,
+            suggest_item_correction,
         )
-        result = suggest_item_correction(db, "Alphamega Full Fat Milx 1L")
-        assert result == "Alphamega Full Fat Milk 1L"
 
-    def test_product_cache_not_found_excluded(self, db):
-        """Negative cache entries should not be used for correction."""
-        import json
-
-        from alibi.identities.matching import suggest_item_correction
-
-        db.execute(
-            "INSERT INTO product_cache (barcode, data, source) VALUES (?, ?, ?)",
-            (
-                "5201054025642",
-                json.dumps({"_not_found": True}),
-                "negative",
-            ),
+        self._seed(db, "Pasta Shop", ["BARILLA TORTELLINI", "BANANA CHIQUITA"])
+        for printed in ("BARILLA TORTELLONI", "BANANAS CHIQUITA"):
+            assert (
+                suggest_item_correction(db, printed, vendor_name="Pasta Shop") is None
+            )
+        assert not is_item_typo_of("PENNE RIGATI BARILLA", "PENNE RIGATE BARILLA")
+        assert not is_item_typo_of("ROSSA BARILLA SAUCE", "ROSSO BARILLA SAUCE")
+        assert not is_item_typo_of(
+            "\u0393\u039b\u03a5\u039a\u039f\u03a0\u0391\u03a4\u0391\u03a4\u0391 \u039a\u03a5\u03a0\u03a1\u039f\u03a5",
+            "\u0393\u0391\u03a5\u039a\u039f\u039b\u0391\u03a4\u0391\u03a4\u0391 \u039a\u03a5\u03a0\u03a1\u039f\u03a5",
         )
-        assert suggest_item_correction(db, "SOME PRODUCT XYZ") is None
 
-    def test_product_cache_short_name_excluded(self, db):
-        """Product names < 3 chars should be excluded."""
-        import json
+    def test_confusable_letter_slip_is_a_misread(self):
+        from alibi.identities.matching import is_item_typo_of
 
-        from alibi.identities.matching import suggest_item_correction
-
-        db.execute(
-            "INSERT INTO product_cache (barcode, data, source) VALUES (?, ?, ?)",
-            (
-                "5201054025642",
-                json.dumps({"product_name": "AB"}),
-                "openfoodfacts",
-            ),
+        assert is_item_typo_of("YOGHVRT PLAIN", "YOGHURT PLAIN")
+        # Latin K for Greek Kappa
+        assert is_item_typo_of(
+            "K\u0391\u03a6\u0395\u03a4\u0395\u03a1\u0399\u0391 FRAPPE",
+            "\u039a\u0391\u03a6\u0395\u03a4\u0395\u03a1\u0399\u0391 FRAPPE",
         )
-        assert suggest_item_correction(db, "AC") is None
+
+    def test_adversarial_shared_prefix_never_renamed(self, db):
+        """Many products sharing a long prefix and ending in different words."""
+        import random
+
+        from alibi.identities.matching import is_item_typo_of
+
+        rng = random.Random(7)
+        alphabet = "abcdefghijklmnopqrstuvwxyz"
+        prefix = "roasted plain salted"
+        for _ in range(300):
+            n = rng.randint(3, 6)
+            a = "".join(rng.choice(alphabet) for _ in range(n))
+            b = "".join(rng.choice(alphabet) for _ in range(n + rng.randint(0, 3)))
+            if a == b:
+                continue
+            printed, known = f"{prefix} {a}", f"{prefix} {b}"
+            if is_item_typo_of(printed, known):
+                # Only a real one-edit slip of a five-letter-plus word qualifies.
+                assert min(len(a), len(b)) >= 5
+
+
+def test_perceptual_hash_applies_exif_rotation(tmp_path):
+    """A camera original (rotation in EXIF) hashes like its rotated copy."""
+    from PIL import Image, ImageDraw
+
+    upright = Image.new("RGB", (120, 240), "white")
+    draw = ImageDraw.Draw(upright)
+    for y in range(10, 230, 20):
+        draw.rectangle((10, y, 10 + (y * 7) % 100, y + 8), fill="black")
+    stored = tmp_path / "stored.jpg"
+    upright.save(stored, quality=95)
+    # Orientation 6: the sensor pixels are the upright picture turned 90 CCW.
+    camera = tmp_path / "camera.jpg"
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    upright.rotate(90, expand=True).save(camera, quality=95, exif=exif)
+
+    assert (
+        hash_distance(compute_perceptual_hash(stored), compute_perceptual_hash(camera))
+        <= 2
+    )
+    assert (
+        hash_distance(compute_average_hash(stored), compute_average_hash(camera)) <= 2
+    )

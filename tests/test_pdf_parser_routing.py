@@ -29,10 +29,7 @@ class TestPdfParserRouting:
             "Milk 1L            2.50 A\n"
             "Bread               1.20 B\n"
             "Butter              2.50 A\n"
-            "SUBTOTAL            6.20\n"
-            "VAT A 19%           0.80\n"
-            "VAT B 9%            0.10\n"
-            "TOTAL EUR           7.10\n"
+            "TOTAL EUR           6.20\n"
             "VISA ****7201\n"
         )
 

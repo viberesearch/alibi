@@ -74,7 +74,7 @@ FREE RANGE EGGS 6 2.49 T2
 HELLENIC FETA 200 3.59 T1
 AQUA MINERAL WATER 6X1.5L 2.69 T1
 PRINGLES ORIGINAL 165 2.99 T1
-NESCAFE CLASSIC 200 6.49 T1
+NESCAFE CLASSIC 200 2.78 T1
 
 Total Before Disc 92.94
 Member Disc -7.25
@@ -250,6 +250,79 @@ class TestExtractHeader:
         assert data["vendor"] == "NUT CRACKER RESTAURANT"
 
 
+class TestHeaderBarePhoneAndEmail:
+    """A phone alone on its header line; an email line is not address text."""
+
+    def _header(self, lines):
+        data: dict = {}
+        _extract_header(lines, data, [])
+        return data
+
+    def test_bare_cy_phone_after_address(self):
+        data = self._header(
+            ["SHOP LTD", "Vellerou St 5", "96746414", "V.A.T. No.: 10154482 N"]
+        )
+        assert data["vendor_phone"] == "96746414"
+        assert data["vendor_address"] == "Vellerou St 5"
+
+    def test_bare_phone_with_country_code(self):
+        data = self._header(["SHOP LTD", "Vellerou St 5", "+357 25212254"])
+        assert data["vendor_phone"] == "+357 25212254"
+
+    def test_bare_phone_negatives(self):
+        # before the vendor, after a registration line, label before it,
+        # wrong first digit, nine digits, a VAT body, a labelled number
+        assert "vendor_phone" not in self._header(["96746414", "SHOP LTD", "Main St 5"])
+        assert "vendor_phone" not in self._header(
+            ["SHOP LTD", "Main St 5", "VAT No.: 10154482N", "96746414"]
+        )
+        assert "vendor_phone" not in self._header(
+            ["SHOP LTD", "Main St 5", "Terminal ID", "96746414"]
+        )
+        assert "vendor_phone" not in self._header(["SHOP LTD", "Main St 5", "16746414"])
+        assert "vendor_phone" not in self._header(
+            ["SHOP LTD", "Main St 5", "967464141"]
+        )
+        assert "vendor_phone" not in self._header(
+            ["SHOP LTD", "Main St 5", "No 96746414"]
+        )
+        assert "vendor_phone" not in self._header(
+            ["SHOP LTD", "Main St 5", "10154482", "VAT"]
+        )
+
+    def test_bare_phone_after_a_registration_or_receipt_label(self):
+        for label in (
+            "VAT Reg.",
+            "\u03a6.\u03a0.\u0391.",
+            "\u0391\u03a6\u039c",
+            "TIC",
+            "Receipt",
+            "Table",
+            "\u03a4\u03b9\u03bc\u03bf\u03bb\u03cc\u03b3\u03b9\u03bf",
+            "Order:",
+        ):
+            assert "vendor_phone" not in self._header(
+                ["SHOP LTD", "Main St 5, Limassol", label, "99123456"]
+            ), label
+        # a place name that merely ends like a label is still a locality
+        data = self._header(["SHOP LTD", "Main St 5", "Casino Strip", "99123456"])
+        assert data["vendor_phone"] == "99123456"
+
+    def test_email_with_trailing_comma_is_not_address(self):
+        data = self._header(["SHOP LTD", "Main St 5, Limassol", "info@shop.com.cy,"])
+        assert "@" not in data["vendor_address"]
+
+    def test_bare_phone_not_taken_below_the_header(self):
+        data = self._header(["SHOP LTD", "Main St 5", "12/03/2026 10:10", "96746414"])
+        assert "vendor_phone" not in data
+
+    def test_email_line_is_not_address_or_vendor(self):
+        data = self._header(["SHOP LTD", "petgarden4@gmail.com", "Main St 5"])
+        assert data["vendor"] == "SHOP LTD"
+        assert data["vendor_address"] == "Main St 5"
+        assert "vendor_website" not in data
+
+
 class TestExtractDateTime:
     def test_papas_date(self):
         data: dict = {}
@@ -265,6 +338,36 @@ class TestExtractDateTime:
         _extract_date_time(PAYMENT_SLIP_OCR, data, gaps)
         assert data["date"] == "2026-02-15"
         assert data["time"] == "20:45"
+
+    def test_day_month_name_two_digit_year(self):
+        """'13-Nov-26' is 13 November 2026 (day first), not 2013-11-26."""
+        data: dict = {}
+        _extract_date_time("Number Date Time\n380651 13-Nov-26 11:59", data, [])
+        assert data["date"] == "2026-11-13"
+        assert data["time"] == "11:59"
+
+    def test_day_month_name_four_digit_year(self):
+        data: dict = {}
+        _extract_date_time("Issued 05-Feb-2026", data, [])
+        assert data["date"] == "2026-02-05"
+
+    def test_day_month_name_impossible_day_ignored(self):
+        data: dict = {}
+        gaps: list = []
+        _extract_date_time("Ref 31-Feb-26", data, gaps)
+        assert "date" not in data
+        assert "date" in gaps
+
+    def test_expiry_dash_date_is_not_the_document_date(self):
+        data: dict = {}
+        _extract_date_time("Exp 03-Dec-25 Batch A1\nPrinted 13-Nov-26", data, [])
+        assert data["date"] == "2026-11-13"
+
+    def test_dash_inside_code_not_a_date(self):
+        """Digits glued to either side ('412-Nov-261') are not a date."""
+        data: dict = {}
+        _extract_date_time("Code 412-Nov-261", data, [])
+        assert "date" not in data
 
     def test_iso_date(self):
         data: dict = {}
@@ -1182,6 +1285,49 @@ class TestThreeStageIntegration:
         prompt_used = call_args[0][2]
         assert "PRE-PARSED DATA" not in prompt_used
 
+    @patch("alibi.extraction.structurer._call_ollama_text")
+    @patch("alibi.extraction.ocr.ocr_image_with_retry")
+    def test_ocr_provenance_reaches_extraction(self, mock_ocr, mock_structure):
+        """The model and route that produced the OCR text are returned as
+        _ocr_model/_ocr_route for the pipeline to record in _meta."""
+
+        def fake_ocr(path, **kwargs):
+            kwargs["provenance"].update(
+                {"model": "qwen3-vl:30b", "route": "fallback_crop_tiled"}
+            )
+            return MINIMAL_TEXT, True
+
+        mock_ocr.side_effect = fake_ocr
+        mock_structure.return_value = {
+            "response": json.dumps(
+                {"vendor": "Unknown", "date": "2026-01-01", "total": 0}
+            )
+        }
+
+        from pathlib import Path
+        from unittest.mock import MagicMock
+
+        with patch("alibi.extraction.vision.get_config") as mock_config:
+            cfg = MagicMock()
+            cfg.ollama_url = "http://test:11434"
+            cfg.ollama_structure_model = "qwen3:8b"
+            cfg.ollama_ocr_model = "glm-ocr"
+            cfg.prompt_mode = "specialized"
+            cfg.skip_llm_threshold = 1.1
+            mock_config.return_value = cfg
+
+            with patch("pathlib.Path.exists", return_value=True):
+                from alibi.extraction.vision import extract_from_image
+
+                result = extract_from_image(
+                    Path("/fake/receipt.jpg"),
+                    doc_type="receipt",
+                    ollama_url="http://test:11434",
+                )
+
+        assert result["_ocr_model"] == "qwen3-vl:30b"
+        assert result["_ocr_route"] == "fallback_crop_tiled"
+
     @patch(
         "alibi.extraction.text_parser._parse_receipt",
         side_effect=RuntimeError("parser crash"),
@@ -1783,9 +1929,9 @@ class TestItemFirstColumnarExtraction:
         "LEGAL RECEIPT: POS-1-112-1-5504\n"
         "Christina Metaxa Pharmacy\n"
         "Christina Metaxa Pharmacy POS 1\n"
-        "Served by Viola Sanyan\n"
-        "Customer Name: aleksandra zharnikova\n"
-        "Phone Number: 35799775953\n"
+        "Served by Staff Member\n"
+        "Customer Name: test customer\n"
+        "Phone Number: 35700000000\n"
         "Item Qty Price Disc Sub Total\n"
         "Tranexamic Acid 500Mg 20 Mull Tablets\n"
         "3886 1 9.45 0.00 9.45\n"
@@ -2000,6 +2146,34 @@ class TestThreeLineItemName:
 # ---------------------------------------------------------------------------
 # classify_ocr_text() unit tests
 # ---------------------------------------------------------------------------
+
+
+class TestClassifyTippedCardSlip:
+    """A JCC slip's AMOUNT / TIP / TOTAL AMOUNT lines are not item lines."""
+
+    def test_tipped_jcc_slip_is_a_payment(self):
+        text = (
+            "JCC PAYMENT SYSTEMS\n0032263-01-4-01 01592\nSAMPLE HOTEL\n"
+            "12/11/2026 19:52:28\nMASTERCARD\n**** **** **** 5679\nPURCHASE\n"
+            "AMOUNT EUR45.00\nTIP EUR4.50\nTOTAL AMOUNT EUR49.50\n"
+            "AUTH.NO.:213483\nFinal amount: 49.50\nCARDHOLDER COPY"
+        )
+        assert classify_ocr_text(text) == "payment_confirmation"
+
+    def test_fuel_receipt_amount_line_stays_a_receipt(self):
+        text = (
+            "SAMPLE PETROLEUM\nPUMP 3\nUnleaded 95 30.52 L\nAmount 45.02\n"
+            "VAT 19% 7.19\nTOTAL 45.02\nVISA **** 1234\nAUTH CODE 998877\n"
+            "TERMINAL ID 55667788"
+        )
+        assert classify_ocr_text(text) == "receipt"
+
+    def test_restaurant_bill_with_tip_line_stays_a_receipt(self):
+        text = (
+            "SAMPLE TAVERN\nVAT 10009897G\n1 MEZE 24.00\n2 BEER 9.00\n"
+            "Tip 3.30\nTOTAL 36.30\nVISA\nAUTH CODE 1234"
+        )
+        assert classify_ocr_text(text) == "receipt"
 
 
 class TestClassifyOcrText:
@@ -2721,6 +2895,19 @@ class TestSession64Improvements:
         result = parse_ocr_text(text, doc_type="receipt")
         assert result.data.get("vendor_vat") == "99000110H"
 
+    def test_vat_registration_no_label(self):
+        """'Reg' inside 'Registration' is not the label (was read as 'istration')."""
+        for line in (
+            "VAT Registration No: 00967962T",
+            "VAT Registration Number 00967962T",
+            "VAT REG00967962T",  # OCR dropped the space
+            "VAT Reg Number 00967962T",
+        ):
+            result = parse_ocr_text(
+                f"STOP & SHOP\n{line}\nTOTAL 1.80", doc_type="receipt"
+            )
+            assert result.data.get("vendor_vat") == "00967962T", line
+
     def test_vat_abbreviated_n(self):
         """VAT N.:10408607Q"""
         text = "My Shop\nVAT N.:10408607Q\nTotal 5.00"
@@ -3167,6 +3354,64 @@ TERMINAL: TM998877
 
 APPROVED
 CARDHOLDER COPY"""
+
+
+class TestVatCheckLetterAfterSpace:
+    def test_reg_number_with_spaced_letter(self):
+        lines = ["HB.AH. IMPORT & EXPORTS LTD", "LIMASSOL", "VAT REG : 10420020 R"]
+        data: dict = {}
+        _extract_header(lines, data, [])
+        assert data.get("vendor_vat") == "10420020R"
+
+    def test_lowercase_or_serial_letter_is_not_taken(self):
+        for line, vat in (
+            ("VAT NO: 10420020 a la carte", "10420020"),
+            ("VAT NO 12345678 S/N 5", "12345678"),
+        ):
+            data: dict = {}
+            _extract_header(["SHOP", line], data, [])
+            assert data.get("vendor_vat") == vat
+
+    def test_letter_starting_a_word_is_not_taken(self):
+        lines = ["SHOP", "VAT NO 10420020 Riverside"]
+        data: dict = {}
+        _extract_header(lines, data, [])
+        assert data.get("vendor_vat") == "10420020"
+
+
+class TestVatColonPrefix:
+    """'VAT: CY10433540H' (colon, no NO/REG qualifier) is the vendor VAT."""
+
+    def test_colon_with_country_prefix(self):
+        lines = ["BEREZKA", "BEREZKA LTD", "VAT: CY10433540H", "Date:13.11.2026"]
+        data: dict = {}
+        _extract_header(lines, data, [])
+        assert data.get("vendor_vat") == "CY10433540H"
+
+    def test_colon_without_space(self):
+        lines = ["PLUS SEA RESTAURANT", "VAT:10009897G", "Tbl 9/1"]
+        data: dict = {}
+        _extract_header(lines, data, [])
+        assert data.get("vendor_vat") == "10009897G"
+
+    def test_colon_with_word_is_not_a_vat(self):
+        lines = ["SHOP", "VAT No 10433540H", "VAT: Included", "Date:13.11.2026"]
+        data: dict = {}
+        _extract_header(lines, data, [])
+        assert data.get("vendor_vat") == "10433540H"
+
+    def test_colon_vat_and_tic_on_one_line(self):
+        lines = ["PLUS SEA RESTAURANT", "VAT:10009897G TIC:12009897I", "Tbl 9/1"]
+        data: dict = {}
+        _extract_header(lines, data, [])
+        assert data.get("vendor_vat") == "10009897G"
+        assert data.get("vendor_tax_id") == "12009897I"
+
+    def test_vat_rate_line_is_not_a_number(self):
+        lines = ["SHOP", "VAT: 19%", "Date:13.11.2026"]
+        data: dict = {}
+        _extract_header(lines, data, [])
+        assert not data.get("vendor_vat")
 
 
 class TestBareVatDetection:
@@ -3927,3 +4172,253 @@ class TestRussianAcquirerIntermediary:
         assert not is_payment_intermediary("Кофемания Тверская")
         assert not is_payment_intermediary("Альфатрейд")
         assert not is_payment_intermediary("Чайхона №1")
+
+
+class TestVatRateColumn:
+    def test_trailing_vat_rate_does_not_hide_amounts(self) -> None:
+        text = "\n".join(
+            [
+                "* ΣΚΛΑΒΕΝΙΤΗΣ COLUMBIA *",
+                "ΑΠΟΔΕΙΞΗ ΛΙΑΝΙΚΗΣ ΠΩΛΗΣΗΣ",
+                "5201262221706",
+                "ΑΓΚΙΝΑΡΕΣ 750g              6,98    5,00%",
+                "5208046287729",
+                "FROGO ΤΑΥΑΚΙΑ ΜΙΚΡ",
+                "1,27 19,00%",
+                "ΜΑΡΟΥΛΙΑ L. BIONDO          1,10    0,00%",
+                "ΣΥΝΟΛΟ         9,35 ΕΥΡΩ",
+            ]
+        )
+        items = parse_ocr_text(text, doc_type="receipt").data["line_items"]
+        assert [i["total_price"] for i in items] == [6.98, 1.27, 1.10]
+
+
+class TestStarBannerVendor:
+    def _vendor(self, *header: str) -> str:
+        text = "\n".join([*header, "12/03/2026 10:15", "ΣΥΝΟΛΟ 9,35 EUR"])
+        return parse_ocr_text(text, doc_type="receipt").data.get("vendor", "")
+
+    def test_star_wrapped_shop_name_is_unwrapped(self) -> None:
+        assert self._vendor("* ΣΚΛΑΒΕΝΙΤΗΣ COLUMBIA *") == "ΣΚΛΑΒΕΝΙΤΗΣ COLUMBIA"
+
+    def test_terminal_banner_is_skipped(self) -> None:
+        vendor = self._vendor(
+            "** SEATIN **", "Credit Card Purchase", "La Boca", "Example Rest. Ltd"
+        )
+        assert vendor == "La Boca"
+
+    @pytest.mark.parametrize(
+        "banner",
+        ["** CUSTOMER COPY **", "*** DUPLICATE ***", "** Costumer Receipt **"],
+    )
+    def test_copy_banners_are_skipped(self, banner: str) -> None:
+        assert self._vendor(banner, "Cafe Example") == "Cafe Example"
+
+    def test_mixed_script_garbled_banner_is_skipped(self) -> None:
+        # Latin/Cyrillic/Greek letters mixed inside one word: OCR garble
+        assert self._vendor("*ΦОРОЛОГIKH АПОΔЕIΘH*", "Cafe Example") == "Cafe Example"
+
+
+class TestGuestBillTime:
+    def _parse(self, *lines: str) -> dict:
+        return parse_ocr_text("\n".join(lines), doc_type="receipt").data
+
+    def test_closed_time_beats_opened_time(self) -> None:
+        data = self._parse(
+            "Ресторан Пример",
+            "23.08.2026 Открыт 16:11 Закрыт 18:42",
+            "Итого к оплате: 1180.00",
+        )
+        assert data["date"] == "2026-08-23"
+        assert data["time"] == "18:42"
+        assert data["_order_opened_time"] == "16:11"
+
+    def test_print_time_beats_opened_time(self) -> None:
+        data = self._parse(
+            "Кафе Пример",
+            "13.10.2026 Открыт 11:40 Печать 12:04",
+            "Итого к оплате: 1480.00",
+        )
+        assert data["time"] == "12:04"
+
+    def test_only_opened_time_is_not_the_document_time(self) -> None:
+        data = self._parse(
+            "ГОСТЕВОЙ СЧЕТ",
+            "Открыт: 26.08.2026 14:16  Заказ № 1",
+            "ИТОГО К ОПЛАТЕ: 1 830,00",
+        )
+        assert data["date"] == "2026-08-26"
+        assert "time" not in data
+        assert data["_order_opened_time"] == "14:16"
+
+    def test_other_time_on_the_page_is_used_when_only_opened(self) -> None:
+        data = self._parse(
+            "Кафе Пример",
+            "Открыт: 26.08.2026 14:16",
+            "ИТОГО К ОПЛАТЕ: 1 830,00",
+            "Оплачено 15:02",
+        )
+        assert data["time"] == "15:02"
+
+    def test_shift_open_line_is_not_an_order_open_time(self) -> None:
+        data = self._parse(
+            "Магазин Пример",
+            "Кассовая смена открыта: 10.10.2026 10:28",
+            "10.10.2026 13:46",
+            "ИТОГО 100.00",
+        )
+        assert "_order_opened_time" not in data
+
+
+class TestHeaderAndTaxLabels:
+    """SAP Customer Checkout layout: town before "Tel.", a receipt-id line,
+    and a labelled tax row ("Net x Tax y Gross z")."""
+
+    SAP = (
+        "Sample Cafe Ltd\n"
+        "Harbour Road 12, 4046,\n"
+        "Seaside Tel. 25000000\n"
+        "VAT number : CY10180201N\n"
+        "Receipt\n"
+        "ID 0001100000001\n"
+        "Date Nov 14, 2026, 8:38:14 AM\n"
+        "Qty Description Price Total\n"
+        "1 Latte 3.50 3.50\n"
+        "Total 3.50\n"
+        "VISA 3.50\n"
+        "Tax details\n"
+        "ID 103 Rate 5.00% Net 3.33 Tax 0.17 Gross 3.50\n"
+    )
+
+    def test_sap_receipt(self) -> None:
+        data = parse_ocr_text(self.SAP).data
+        assert data["vendor_address"] == "Harbour Road 12, 4046, Seaside"
+        assert data["vendor_phone"] == "25000000"
+        assert data["tax"] == 0.17
+
+    def test_column_tax_row_keeps_last_amount(self) -> None:
+        text = "Shop\nMain St 1\nBread 5.00\nTotal 65.50\nA VAT 9.00% 60.09 5.41\n"
+        assert parse_ocr_text(text).data["tax"] == 5.41
+
+    def test_town_with_bare_phone_is_not_an_id_line(self) -> None:
+        text = "Shop Ltd\nHarbour Road 5, 4046\nSeaside 25000000\nBread 1.00\n"
+        assert parse_ocr_text(text).data["vendor_address"] == (
+            "Harbour Road 5, 4046, Seaside 25000000"
+        )
+
+    def test_service_line_before_phone_is_not_a_town(self) -> None:
+        text = (
+            "Shop Ltd\nHarbour Road 5, 4046\nCustomer care Tel. 80000000\nBread 1.00\n"
+        )
+        assert parse_ocr_text(text).data["vendor_address"] == "Harbour Road 5, 4046"
+
+
+class TestHeaderAndTaxReviewCases:
+    """Cases found by the adversarial review of the SAP-layout fixes."""
+
+    def test_non_town_before_phone_is_not_appended(self) -> None:
+        for third in (
+            "Head office Tel 25000000",
+            "Hotel Atlantis Tel. 25000000",
+            "Sample Cafe Tel. 25000000",
+            "Hotel 25000000",
+        ):
+            text = f"Sample Cafe\n12 Harbour Ave\n{third}\nBread 1.00\n"
+            assert parse_ocr_text(text).data["vendor_address"] == "12 Harbour Ave"
+
+    def test_town_needs_an_open_address_line(self) -> None:
+        text = "Sample Cafe\n12 Harbour Ave,\nSeaside Tel. 25000000\nBread 1.00\n"
+        assert parse_ocr_text(text).data["vendor_address"] == "12 Harbour Ave, Seaside"
+
+    def test_id_line_before_the_address_keeps_the_address(self) -> None:
+        text = "Sample Cafe\nID 0001100000001\n12 Harbour Ave\nBread 1.00\n"
+        assert parse_ocr_text(text).data["vendor_address"] == "12 Harbour Ave"
+
+    @pytest.mark.parametrize(
+        "line, tax",
+        [
+            ("Net 6.48 Tax 5.00 0.32 Gross 6.80", 0.32),
+            ("Net 6.48 Tax 5% 0.32 Gross 6.80", 0.32),
+            ("Net of Tax 6.48 Tax 0.32 Gross 6.80", 0.32),
+            ("Net 100.00 Tax 5.00 Gross 105.00", 5.0),
+        ],
+    )
+    def test_labelled_tax_variants(self, line: str, tax: float) -> None:
+        text = f"Shop\nMain St 1\nBread 6.80\nTotal 6.80\n{line}\n"
+        assert parse_ocr_text(text).data["tax"] == tax
+
+
+class TestGreekMeridiem:
+    """Greek tills print "μ.μ." (PM) / "π.μ." (AM); OCR reads μ as ú or u."""
+
+    def test_parser_reads_greek_pm(self):
+        data: dict = {}
+        _extract_date_time("DATE:14/11/2026\nTIME:: 01:34 μ.μ.", data, [])
+        assert data["time"] == "13:34"
+
+    def test_parser_reads_ocr_lookalike_pm(self):
+        data: dict = {}
+        _extract_date_time("DATE:14/11/2026\nCASHIER:X TIME:: 01:34 ú.Ú.", data, [])
+        assert data["time"] == "13:34"
+
+    def test_parser_reads_greek_am_noon_rule(self):
+        data: dict = {}
+        _extract_date_time("Ώρα 12:05 π.μ.", data, [])
+        assert data["time"] == "00:05"
+
+    def test_amount_word_is_not_am(self):
+        data: dict = {}
+        _extract_date_time("10:15 Amount 4.20", data, [])
+        assert data["time"] == "10:15"
+
+    def test_cloud_time_follows_printed_pm(self):
+        from alibi.extraction.text_parser import apply_printed_meridiem
+
+        extracted = {"time": "01:34"}
+        apply_printed_meridiem(extracted, "TIME:: 01:34 ú.Ú.\nTOTAL 6,36")
+        assert extracted["time"] == "13:34"
+
+    def test_time_without_marker_is_left(self):
+        from alibi.extraction.text_parser import apply_printed_meridiem
+
+        extracted = {"time": "09:40:09"}
+        apply_printed_meridiem(extracted, "TIME:99 09:40:09\nTOTAL 1.45")
+        assert extracted["time"] == "09:40:09"
+
+    def test_date_and_time_on_one_line_read_the_marker(self):
+        data: dict = {}
+        _extract_date_time("14/11/2026 01:34 μ.μ.", data, [])
+        assert data["time"] == "13:34"
+
+    def test_marker_after_24_hour_time_is_ignored(self):
+        data: dict = {}
+        _extract_date_time("ΩΡΑ 19:45 µ.µ.", data, [])
+        assert data["time"] == "19:45"
+
+    def test_word_or_next_line_is_not_a_marker(self):
+        for text in ("10:15 ΜΜΕ", "Time 10:15\nΜΜ", "Time 10:15\nPM 4"):
+            data: dict = {}
+            _extract_date_time(text, data, [])
+            assert data["time"] == "10:15", text
+
+    def test_another_time_with_pm_does_not_move_this_one(self):
+        from alibi.extraction.text_parser import apply_printed_meridiem
+
+        extracted = {"time": "01:34"}
+        apply_printed_meridiem(extracted, "Open 08:00 - 10:00 p.m.\nTIME 01:34")
+        assert extracted["time"] == "01:34"
+
+
+class TestGreekAfmLabel:
+    """The ΑΦΜ label as OCR prints it: Greek, Latin or Cyrillic look-alikes, AFM."""
+
+    def test_label_spellings_give_the_bare_nine_digits(self):
+        for label in ("AΦΜ:", "ΑΦΜ", "AFM:", "АФМ.", "Α.Φ.Μ.:"):
+            text = f"ALPHA CANTEEN A.E\n{label} 800799211 ΔΟΥ ΚΕΦΟΔΕ\nΣΥΝΟΛΟ 12,70"
+            result = parse_ocr_text(text, doc_type="receipt")
+            assert result.data.get("vendor_vat") == "800799211", label
+
+    def test_vat_reg_label_is_unchanged(self):
+        text = "ACME Store\nVAT REG: CY - 99000110 H\nTotal 10.00"
+        result = parse_ocr_text(text, doc_type="receipt")
+        assert result.data.get("vendor_vat") == "99000110H"

@@ -187,7 +187,7 @@ def spending_analysis(
     }
 
     if group_by == "category":
-        from_clause = "FROM facts JOIN fact_items fi ON facts.id = fi.fact_id"
+        from_clause = "FROM facts JOIN reliable_fact_items fi ON facts.id = fi.fact_id"
         group_expr = "COALESCE(fi.category, 'Uncategorized')"
     else:
         group_expr = group_exprs[group_by]

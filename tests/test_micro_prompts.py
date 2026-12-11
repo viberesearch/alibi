@@ -498,3 +498,185 @@ class TestHelpers:
     def test_last_n_lines_more_than_available(self):
         text = "line1\nline2"
         assert _last_n_lines(text, 10) == "line1\nline2"
+
+
+class TestMergeReconciliation:
+    """The printed total arbitrates between parser items and LLM items."""
+
+    @staticmethod
+    def _merge(parser_items, llm_items, total=6.0, **extra):
+        base = {"line_items": parser_items, "total": total, **extra}
+        prompts = [
+            MicroPrompt(fields=["line_items"], region="body", prompt="", ocr_text="")
+        ]
+        return merge_micro_responses(base, prompts, [{"line_items": llm_items}])
+
+    @staticmethod
+    def _item(name, qty, unit, total, **extra):
+        return {
+            "name": name,
+            "quantity": qty,
+            "unit_price": unit,
+            "total_price": total,
+            **extra,
+        }
+
+    def test_non_dict_llm_items_are_skipped(self):
+        parser = [self._item("Cheese", 2, 3.0, 6.0)]
+        llm = [
+            "Cheese 6.00",
+            None,
+            7,
+            self._item("Cheese", 2, 3.0, 6.0, category="dairy"),
+        ]
+        merged = self._merge(parser, llm)["line_items"]
+        assert [i["name"] for i in merged] == ["Cheese"]
+
+    def test_all_garbage_llm_items_keep_parser_items(self):
+        parser = [self._item("Cheese", 2, 3.0, 6.0)]
+        merged = self._merge(parser, ["A 10", "B 5"])["line_items"]
+        assert merged == parser
+        assert self._merge(parser, "not a list")["line_items"] == parser
+
+    def test_parser_numbers_kept_when_the_llm_breaks_the_sum(self):
+        parser = [self._item("Cheese", 2, 3.0, 6.0)]
+        llm = [self._item("Cheese", 3, 2.5, 7.5, category="dairy", name_en="Cheese")]
+        merged = self._merge(parser, llm)["line_items"]
+        assert [(i["quantity"], i["unit_price"], i["total_price"]) for i in merged] == [
+            (2, 3.0, 6.0)
+        ]
+        assert merged[0]["category"] == "dairy"
+
+    def test_llm_numbers_used_when_only_the_llm_reconciles(self):
+        parser = [self._item("Cheese", 2, 3.0, 7.0)]
+        llm = [self._item("Cheese", 2, 3.0, 6.0)]
+        merged = self._merge(parser, llm)["line_items"]
+        assert merged[0]["total_price"] == 6.0
+
+    def test_spurious_long_parser_list_loses_to_reconciling_llm_list(self):
+        parser = [self._item(f"Junk {i}", 1, 2.0, 2.0) for i in range(27)]
+        llm = [self._item("Cake", 1, 2.0, 2.0) for _ in range(3)]
+        merged = self._merge(parser, llm)["line_items"]
+        assert len(merged) == 3
+
+    def test_reconciling_parser_beats_longer_llm_list(self):
+        parser = [self._item("Cheese", 2, 3.0, 6.0)]
+        llm = [self._item("Cheese", 1, 3.0, 3.0), self._item("Milk", 1, 5.0, 5.0)]
+        merged = self._merge(parser, llm)["line_items"]
+        assert len(merged) == 1 and merged[0]["total_price"] == 6.0
+
+    def test_neither_reconciles_keeps_the_old_merge(self):
+        parser = [self._item("Cheese", 2, 3.0, 7.0)]
+        llm = [self._item("Cheese", 2, 3.0, 8.0, category="dairy")]
+        merged = self._merge(parser, llm)["line_items"]
+        assert merged[0]["total_price"] == 8.0 and merged[0]["category"] == "dairy"
+
+    @pytest.mark.parametrize("total", [None, 0])
+    def test_no_total_keeps_the_old_behaviour(self, total):
+        parser = [self._item("Cheese", 2, 3.0, 6.0)]
+        llm = [self._item("Cheese", 3, 2.5, 7.5)]
+        merged = self._merge(parser, llm, total=total)["line_items"]
+        assert merged[0]["total_price"] == 7.5
+
+    def test_printed_discount_counts_as_reconciling(self):
+        parser = [self._item("Cheese", 2, 3.0, 6.0), self._item("Milk", 1, 4.0, 4.0)]
+        llm = [self._item("Cheese", 2, 3.0, 9.0), self._item("Milk", 1, 4.0, 4.0)]
+        merged = self._merge(parser, llm, total=8.5, discount=-1.5)["line_items"]
+        assert merged[0]["total_price"] == 6.0
+
+    def test_tolerance_edge(self):
+        parser = [self._item("Cheese", 2, 3.0, 6.02)]
+        llm = [self._item("Cheese", 3, 2.5, 7.5)]
+        assert self._merge(parser, llm)["line_items"][0]["total_price"] == 6.02
+        parser = [self._item("Cheese", 2, 3.0, 6.03)]
+        assert self._merge(parser, llm)["line_items"][0]["total_price"] == 7.5
+
+    def test_discount_row_and_missing_total_price(self):
+        parser = [
+            self._item("Cheese", 2, 3.0, None),
+            self._item("Coupon", 1, -1.0, -1.0),
+        ]
+        llm = [self._item("Cheese", 1, 9.0, 9.0), self._item("Coupon", 1, -1.0, -1.0)]
+        merged = self._merge(parser, llm, total=5.0)["line_items"]
+        assert [i["name"] for i in merged] == ["Cheese", "Coupon"]
+        assert merged[0]["quantity"] == 2
+
+    def test_llm_reordering_does_not_mix_numbers(self):
+        parser = [self._item("Cheese", 1, 4.0, 4.0), self._item("Milk", 1, 2.0, 2.0)]
+        llm = [
+            self._item("Milk", 1, 20.0, 20.0, category="dairy"),
+            self._item("Cheese", 1, 40.0, 40.0, category="cheese"),
+        ]
+        merged = self._merge(parser, llm)["line_items"]
+        by_name = {i["name"]: i for i in merged}
+        assert by_name["Cheese"]["total_price"] == 4.0
+        assert by_name["Cheese"]["category"] == "cheese"
+        assert by_name["Milk"]["total_price"] == 2.0
+        assert by_name["Milk"]["category"] == "dairy"
+
+    def test_llm_reorder_with_normalised_names_keeps_names_with_their_prices(self):
+        parser = [
+            self._item("MLK 3% 1L", 1, 1.2, 1.2),
+            self._item("BRD WHT", 1, 2.5, 2.5),
+        ]
+        llm = [
+            self._item("White bread", 1, 2.6, 2.6, category="bakery"),
+            self._item("Milk 3% 1L", 1, 1.3, 1.3, category="dairy"),
+        ]
+        merged = self._merge(parser, llm, total=3.7)["line_items"]
+        by_price = {i["total_price"]: i for i in merged}
+        # no name matches and the prices differ: no item takes the other's name
+        assert by_price[1.2]["name"] == "MLK 3% 1L"
+        assert by_price[2.5]["name"] == "BRD WHT"
+        assert by_price[1.2].get("category") != "bakery"
+
+    def test_same_price_positional_item_still_donates_its_name(self):
+        parser = [
+            self._item("MLK 3% 1L", 1, 1.2, 1.2),
+            self._item("BRD WHT", 1, 2.5, 2.5),
+        ]
+        llm = [
+            self._item("Milk 3% 1L", 1, 1.2, 1.2, category="dairy"),
+            self._item("White bread", 1, 9.0, 9.0, category="bakery"),
+        ]
+        merged = self._merge(parser, llm, total=3.7)["line_items"]
+        assert [i["name"] for i in merged] == ["Milk 3% 1L", "BRD WHT"]
+        assert merged[0]["total_price"] == 1.2
+
+    def test_string_numbers_from_the_llm(self):
+        parser = [self._item("Cheese", 2, 3.0, 6.0)]
+        llm = [self._item("Cheese", "2", "3.00", "7.50")]
+        merged = self._merge(parser, llm)["line_items"]
+        assert merged[0]["total_price"] == 6.0
+
+
+class TestLineItemsPromptTotal:
+    def test_prompt_states_total_and_item_sum(self):
+        items = [{"name": "A", "total_price": 5.0}, {"name": "B", "total_price": 5.0}]
+        prompt = _build_line_items_prompt("A 5.00\nB 5.00", "receipt", items, 6.0)
+        assert "Receipt total: 6.00" in prompt and "add up to 10.00" in prompt
+
+    def test_prompt_without_total_is_unchanged(self):
+        items = [{"name": "A", "total_price": 5.0}]
+        assert "Receipt total" not in _build_line_items_prompt("A", "receipt", items)
+
+    def test_body_prompt_built_when_item_confidence_was_lowered(self):
+        parse = ParseResult(
+            data={
+                "vendor": "X",
+                "date": "2026-01-01",
+                "total": 6.0,
+                "line_items": [{"name": "A", "total_price": 10.0}],
+            },
+            confidence=0.86,
+            field_confidence={
+                "vendor": 1.0,
+                "date": 1.0,
+                "total": 1.0,
+                "line_items": 0.5,
+            },
+        )
+        prompts = build_micro_prompts(parse, "A 10.00", "receipt")
+        body = [p for p in prompts if p.region == "body"]
+        assert len(body) == 1 and body[0].fields == ["line_items"]
+        assert "Receipt total: 6.00" in body[0].prompt

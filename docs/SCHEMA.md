@@ -62,6 +62,7 @@ erDiagram
         decimal total_amount
         text currency
         date event_date
+        int items_unreliable
     }
 
     fact_items {
@@ -155,7 +156,7 @@ Confirmed transactions derived from collapsed clouds. The single source of truth
 | `subscription_payment` | Recurring payment |
 
 ### fact_items
-Denormalized line items for fast queries and analytics. Key fields for deep analysis:
+Denormalized line items for fast queries and analytics. `facts.items_unreliable` (migration 048) marks a fact whose item names are OCR hallucinations (YAML `items_unreliable: true`); the view `reliable_fact_items` is `fact_items` without those facts, and item-level readers select from it (see [FACT_STATUS_AND_DEDUP.md](FACT_STATUS_AND_DEDUP.md)). Key fields for deep analysis:
 
 | Field | Purpose |
 |-------|---------|
@@ -199,7 +200,7 @@ User-defined canonical entities for vendor deduplication. A single identity grou
 Entity types: `vendor`, `item`, `pos_provider`.
 
 ### identity_members
-Values that belong to an identity. Member types: `name`, `normalized_name`, `vat_number`, `tax_id`, `vendor_key`, `barcode`.
+Values that belong to an identity. Member types: `name`, `normalized_name`, `legal_name`, `vat_number`, `tax_id`, `vendor_key`, `barcode`. `name` and `normalized_name` hold trade names; `legal_name` holds the legal entity ("ООО ...", "ИП ..."), which links documents only with corroboration (see [MULTI_COUNTRY_RECEIPTS.md](MULTI_COUNTRY_RECEIPTS.md#one-merchant-under-several-names)).
 
 ## Supporting Tables
 
@@ -220,6 +221,6 @@ Values that belong to an identity. Member types: `name`, `normalized_name`, `vat
 
 ## Schema Management
 
-The database schema is **generated** into `alibi/db/schema.sql` from the migration chain — it is a build artifact, not hand-maintained. Migrations live in `alibi/db/migrations/` (002–044) with UP and DOWN blocks for reversibility, and the `schema_version` table tracks applied versions (current head: **44**). A consistency test asserts the committed `schema.sql` matches a fresh generation, so the two can never drift.
+The database schema is **generated** into `alibi/db/schema.sql` from the migration chain — it is a build artifact, not hand-maintained. Migrations live in `alibi/db/migrations/` (002–048) with UP and DOWN blocks for reversibility, and the `schema_version` table tracks applied versions (current head: **48**). A consistency test asserts the committed `schema.sql` matches a fresh generation, so the two can never drift.
 
 To add a schema change: write a new migration, then regenerate the snapshot with `uv run python scripts/generate_schema.py` (never hand-edit `schema.sql`). Existing databases auto-migrate to head on the next `lt` command (backup-first). See the [Contributing Guide](../CONTRIBUTING.md#adding-a-migration).

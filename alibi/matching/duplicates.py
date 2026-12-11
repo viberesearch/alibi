@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 import imagehash
 import yaml
-from PIL import Image
+from PIL import Image, ImageOps
 
 from alibi.normalizers.vendors import normalize_vendor_slug
 
@@ -73,11 +73,15 @@ def compute_perceptual_hash(image_path: Path) -> str:
     Args:
         image_path: Path to the image file
 
+    The picture is hashed as it is shown: a camera original records its
+    rotation in EXIF, and the optimizer stores the rotated pixels, so both
+    must hash the same.
+
     Returns:
         Perceptual hash as hex string
     """
-    img = Image.open(image_path)
-    return str(imagehash.dhash(img))
+    with Image.open(image_path) as img:
+        return str(imagehash.dhash(ImageOps.exif_transpose(img)))
 
 
 def compute_average_hash(image_path: Path) -> str:
@@ -87,10 +91,11 @@ def compute_average_hash(image_path: Path) -> str:
         image_path: Path to the image file
 
     Returns:
-        Average hash as hex string
+        Average hash as hex string (of the picture as shown, EXIF rotation
+        applied)
     """
-    img = Image.open(image_path)
-    return str(imagehash.average_hash(img))
+    with Image.open(image_path) as img:
+        return str(imagehash.average_hash(ImageOps.exif_transpose(img)))
 
 
 def hash_distance(hash1: str, hash2: str) -> int:

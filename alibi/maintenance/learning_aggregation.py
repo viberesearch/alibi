@@ -382,7 +382,7 @@ def fix_weighed_item_units(
     # unit_quantity * unit_price is within 2% of total_price
     pcs_weighed = conn.execute("""
         SELECT id, name, unit, unit_quantity, unit_price, total_price
-        FROM fact_items
+        FROM reliable_fact_items
         WHERE unit IN ('pcs', 'other')
           AND unit_quantity IS NOT NULL
           AND unit_quantity > 0 AND unit_quantity < 10.0
@@ -413,7 +413,7 @@ def fix_weighed_item_units(
     # Only when unit_price != total_price (otherwise ambiguous)
     kg_no_uq = conn.execute("""
         SELECT id, name, unit_price, total_price
-        FROM fact_items
+        FROM reliable_fact_items
         WHERE unit = 'kg'
           AND unit_quantity IS NULL
           AND unit_price IS NOT NULL AND unit_price > 0
@@ -478,7 +478,7 @@ def fix_packaged_item_pricing(
     # unit_price * quantity ≈ total_price means unit_price is per-package
     g_items = conn.execute("""
         SELECT id, name, quantity, unit_quantity, unit_price, total_price
-        FROM fact_items
+        FROM reliable_fact_items
         WHERE unit = 'g'
           AND unit_quantity IS NOT NULL AND unit_quantity > 0
           AND unit_price IS NOT NULL AND unit_price > 0
@@ -520,7 +520,7 @@ def fix_packaged_item_pricing(
     # Detect: unit=kg, unit_quantity < 1, unit_price ≈ total_price / quantity
     kg_per_package = conn.execute("""
         SELECT id, name, quantity, unit_quantity, unit_price, total_price
-        FROM fact_items
+        FROM reliable_fact_items
         WHERE unit = 'kg'
           AND unit_quantity IS NOT NULL AND unit_quantity > 0 AND unit_quantity < 1
           AND unit_price IS NOT NULL AND unit_price > 0
@@ -573,13 +573,13 @@ def delete_garbage_items(db: DatabaseManager) -> DataQualityReport:
     - Geographic region descriptions parsed as items
     - VAT detail lines (tax rate + amounts)
 
-    Uses v2_store.delete_fact_items() directly since these aren't
-    corrections to valid data — they're removing erroneous entries.
+    Goes through ``delete_items_recorded``: these are not corrections to valid
+    data, but the removal must still survive a re-collapse and a re-ingest.
 
     Returns:
         DataQualityReport with counts and details.
     """
-    from alibi.db.v2_store import delete_fact_items
+    from alibi.services.correction import delete_items_recorded
 
     report = DataQualityReport()
     conn = db.get_connection()
@@ -616,7 +616,7 @@ def delete_garbage_items(db: DatabaseManager) -> DataQualityReport:
         placeholders = ",".join("?" for _ in exact_garbage)
         rows = conn.execute(
             f"SELECT fi.id, fi.name, fi.total_price, f.vendor_key "
-            f"FROM fact_items fi "
+            f"FROM reliable_fact_items fi "
             f"JOIN facts f ON fi.fact_id = f.id "
             f"WHERE fi.name IN ({placeholders})",
             list(exact_garbage),
@@ -633,7 +633,7 @@ def delete_garbage_items(db: DatabaseManager) -> DataQualityReport:
     for pattern in like_patterns:
         rows = conn.execute(
             "SELECT fi.id, fi.name, fi.total_price, f.vendor_key "
-            "FROM fact_items fi "
+            "FROM reliable_fact_items fi "
             "JOIN facts f ON fi.fact_id = f.id "
             "WHERE fi.name LIKE ?",
             (pattern,),
@@ -650,7 +650,7 @@ def delete_garbage_items(db: DatabaseManager) -> DataQualityReport:
     # Items that are clearly footer/receipt concatenation blobs (>200 chars)
     long_garbage = conn.execute(
         "SELECT fi.id, fi.name, fi.total_price, f.vendor_key "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE LENGTH(fi.name) > 200"
     ).fetchall()
@@ -667,7 +667,7 @@ def delete_garbage_items(db: DatabaseManager) -> DataQualityReport:
     # and name matches patterns like "Q." or similar
     short_garbage = conn.execute(
         "SELECT fi.id, fi.name, fi.total_price, f.vendor_key "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE LENGTH(fi.name) <= 2 "
         "  AND fi.brand IS NULL AND fi.category IS NULL"
@@ -681,8 +681,29 @@ def delete_garbage_items(db: DatabaseManager) -> DataQualityReport:
                 f"total={row['total_price']})"
             )
 
+    # Whatever collapse itself skips as no product (tax, payment, total lines)
+    # goes too, so cleaning and collapsing apply one rule.
+    from alibi.clouds.collapse import is_non_product_name
+
+    for row in conn.execute(
+        "SELECT fi.id, fi.name, fi.total_price, fi.enrichment_source, f.vendor_key "
+        "FROM reliable_fact_items fi JOIN facts f ON fi.fact_id = f.id"
+    ).fetchall():
+        if (
+            row["id"] not in garbage_ids
+            and row["enrichment_source"] != "tip"
+            and is_non_product_name(row["name"], row["total_price"])
+        ):
+            garbage_ids.append(row["id"])
+            garbage_details.append(
+                f"non-product: {row['name']!r} "
+                f"(vendor={row['vendor_key']}, total={row['total_price']})"
+            )
+
     if garbage_ids:
-        deleted = delete_fact_items(db, garbage_ids)
+        # Recorded: each deletion is logged and its YAML line flagged, so a
+        # re-ingest or re-collapse does not restore it.
+        deleted = delete_items_recorded(db, garbage_ids, reason="garbage line").deleted
         report.units_fixed = deleted
         report.details = garbage_details
         logger.info("Deleted %d garbage items from fact_items", deleted)
@@ -709,7 +730,7 @@ def stamp_extraction_source(db: DatabaseManager) -> DataQualityReport:
 
     rows = conn.execute(
         "SELECT fi.id, fi.name, fi.brand, fi.category, f.vendor_key "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE fi.enrichment_source IS NULL "
         "  AND fi.brand IS NOT NULL AND fi.brand != '' "
@@ -873,7 +894,7 @@ def fill_brand_category_gaps(db: DatabaseManager) -> DataQualityReport:
 
     rows = conn.execute(
         "SELECT fi.id, fi.name, fi.brand, f.vendor_key "
-        "FROM fact_items fi "
+        "FROM reliable_fact_items fi "
         "JOIN facts f ON fi.fact_id = f.id "
         "WHERE fi.brand IS NOT NULL AND fi.brand != '' "
         "  AND fi.category IS NULL"
@@ -931,8 +952,8 @@ def backfill_comparable_names(db: DatabaseManager) -> DataQualityReport:
     # First: backfill from siblings that already have comparable_name
     rows = conn.execute(
         "SELECT DISTINCT fi.id, fi.name_normalized, sib.comparable_name "
-        "FROM fact_items fi "
-        "JOIN fact_items sib ON sib.name_normalized = fi.name_normalized "
+        "FROM reliable_fact_items fi "
+        "JOIN reliable_fact_items sib ON sib.name_normalized = fi.name_normalized "
         "WHERE (fi.comparable_name IS NULL OR fi.comparable_name = '') "
         "  AND sib.comparable_name IS NOT NULL AND sib.comparable_name != '' "
         "  AND fi.name IS NOT NULL"
@@ -959,7 +980,7 @@ def backfill_comparable_names(db: DatabaseManager) -> DataQualityReport:
 
     # Count remaining gaps
     remaining = conn.execute(
-        "SELECT COUNT(*) FROM fact_items "
+        "SELECT COUNT(*) FROM reliable_fact_items "
         "WHERE (comparable_name IS NULL OR comparable_name = '') "
         "  AND name IS NOT NULL"
     ).fetchone()[0]

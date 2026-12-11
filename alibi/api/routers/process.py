@@ -173,22 +173,34 @@ async def process_batch(
     folder_context.user_id = user["id"]
     _apply_map_url(folder_context, map_url)
 
-    responses: list[ProcessResponse] = []
-    for upload in files:
-        ext = Path(upload.filename or "").suffix.lower()
-        if ext not in ALLOWED_EXTENSIONS:
-            raise HTTPException(status_code=400, detail=f"Unsupported file type: {ext}")
+    results = []
+    try:
+        for upload in files:
+            ext = Path(upload.filename or "").suffix.lower()
+            if ext not in ALLOWED_EXTENSIONS:
+                raise HTTPException(
+                    status_code=400, detail=f"Unsupported file type: {ext}"
+                )
 
-        data = await upload.read()
-        if len(data) > MAX_UPLOAD_SIZE:
-            raise HTTPException(status_code=413, detail="File too large (max 50MB)")
+            data = await upload.read()
+            if len(data) > MAX_UPLOAD_SIZE:
+                raise HTTPException(status_code=413, detail="File too large (max 50MB)")
 
-        filename = upload.filename or "upload.bin"
-        result = ingestion.process_bytes(
-            db, data, filename, folder_context=folder_context
-        )
-        responses.append(ProcessResponse(**_result_to_response(result, db)))
-    return responses
+            filename = upload.filename or "upload.bin"
+            results.append(
+                ingestion.process_bytes(
+                    db,
+                    data,
+                    filename,
+                    folder_context=folder_context,
+                    trip_context=False,
+                )
+            )
+    finally:
+        # One trip-context pass for the files stored, also when a later file
+        # aborts the batch (a retry would find them as duplicates and skip it).
+        ingestion.refresh_trip_context(db, results)
+    return [ProcessResponse(**_result_to_response(r, db)) for r in results]
 
 
 @router.post("/group", response_model=ProcessResponse)

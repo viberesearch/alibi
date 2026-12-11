@@ -435,6 +435,55 @@ def facts_set_cloud(bundle_id: str, cloud_id: str | None, detach: bool) -> None:
         console.print("[red]Failed to update bundle.[/red]")
 
 
+@facts.command("audit-pairs")
+def facts_audit_pairs() -> None:
+    """List receipt/slip pairs that may be one payment with a misread day, and
+    annotations carried twice (read-only)."""
+    from alibi.annotations.store import find_duplicate_annotations
+    from alibi.db.v2_store import find_possible_misdated_pairs
+
+    db_manager = get_db()
+    if not db_manager.is_initialized():
+        console.print("[yellow]Database not initialized.[/yellow]")
+        return
+
+    pairs = find_possible_misdated_pairs(db_manager)
+    if pairs:
+        table = Table(title="Possibly one payment, a day misread")
+        for col in (
+            "Vendor",
+            "Amount",
+            "Receipt",
+            "Slip",
+            "Receipt cloud",
+            "Slip cloud",
+        ):
+            table.add_column(col)
+        for p in pairs:
+            table.add_row(
+                str(p["vendor"]),
+                p["amount"],
+                p["receipt_at"],
+                p["slip_at"],
+                p["receipt_cloud"][:8],
+                p["slip_cloud"][:8],
+            )
+        console.print(table)
+    else:
+        console.print("No possible misdated receipt/slip pairs.")
+
+    dups = find_duplicate_annotations(db_manager)
+    if dups:
+        console.print(f"[yellow]{len(dups)} annotation(s) carried twice:[/yellow]")
+        for d in dups:
+            console.print(
+                f"  {d['target_type']} {str(d['target_id'])[:8]} "
+                f"{d['annotation_type']}/{d['key']} x{d['rows']}"
+            )
+    else:
+        console.print("No duplicated annotations.")
+
+
 @facts.command("recollapse")
 @click.argument("cloud_id")
 def facts_recollapse(cloud_id: str) -> None:
@@ -466,15 +515,27 @@ def facts_recollapse(cloud_id: str) -> None:
     "apply_changes",
     is_flag=True,
     default=False,
-    help="Delete redundant twins (default: dry-run plan only).",
+    help="Merge duplicate twins (default: dry-run plan only).",
 )
-def facts_dedup(apply_changes: bool) -> None:
+@click.option(
+    "--delete-redundant",
+    "delete_redundant",
+    is_flag=True,
+    default=False,
+    help="With --apply: delete the redundant twin's documents instead of "
+    "attaching them to the kept fact.",
+)
+def facts_dedup(apply_changes: bool, delete_redundant: bool) -> None:
     """Detect and resolve duplicate facts (same transaction ingested twice).
 
-    Auto-merges only corroborated duplicates — a zero-item twin, a matching
-    document perceptual hash, or overlapping item prices — keeping the richest
-    twin. Anything ambiguous is listed under REVIEW and left untouched. Back up
-    the database before running with --apply.
+    Auto-merges only corroborated duplicates: a zero-item twin that is not a
+    card slip, or item prices overlapping on two or more distinct prices with
+    event times within five minutes. A perceptual-hash match is not evidence.
+    The richest twin is kept and the other twin's documents are attached to its
+    cloud (both photos stay on one fact; no document is deleted unless
+    --delete-redundant). The twin with owner-confirmed items is kept; when
+    both have them the pair goes to REVIEW. Anything ambiguous is listed under REVIEW and left
+    untouched. Back up the database before running with --apply.
     """
     from alibi.services.dedup import deduplicate_facts
 
@@ -483,14 +544,17 @@ def facts_dedup(apply_changes: bool) -> None:
         console.print("[yellow]Database not initialized.[/yellow]")
         return
 
-    report = deduplicate_facts(db_manager, apply=apply_changes)
+    report = deduplicate_facts(
+        db_manager, apply=apply_changes, delete_redundant=delete_redundant
+    )
 
     for action in report.resolved:
         k, r = action.keeper, action.redundant
         verb = "MERGED" if apply_changes else "WOULD MERGE"
         console.print(
             f"[green]{verb}[/green] keep {k.fact_id[:8]} (items={k.n_items}) "
-            f"<- drop {r.fact_id[:8]} (items={r.n_items})  "
+            f"<- {'delete' if delete_redundant else 'attach'} "
+            f"{r.fact_id[:8]} (items={r.n_items})  "
             f"[dim]{k.vendor}/{k.event_date}/{k.total_amount} — {action.reason}[/dim]"
         )
     for action in report.review:
@@ -508,9 +572,53 @@ def facts_dedup(apply_changes: bool) -> None:
     )
     if not apply_changes and report.resolved_count:
         console.print(
-            "[dim]Dry-run only. Re-run with --apply to delete redundant twins "
-            "(back up the DB first).[/dim]"
+            "[dim]Dry-run only. Re-run with --apply to attach the redundant "
+            "twins' documents to the kept facts (back up the DB first).[/dim]"
         )
+
+
+@facts.command("recompute-status")
+@click.option(
+    "--apply",
+    "apply_changes",
+    is_flag=True,
+    default=False,
+    help="Write the new statuses (default: dry-run, list the changes).",
+)
+def facts_recompute_status(apply_changes: bool) -> None:
+    """Re-derive every fact's status from its documents and bundles.
+
+    Re-collapses each cloud in memory and compares the status: duplicate photos
+    and receipt+slip pairs with corroborated vendors become confirmed, a
+    flagged document whose items add up to its total stops needing review, and
+    a lost needs_review flag comes back. Only facts.status is written; items,
+    totals and annotations are never touched. Back up the database first.
+    """
+    from alibi.services.facts import recompute_fact_status
+
+    db_manager = get_db()
+    if not db_manager.is_initialized():
+        console.print("[yellow]Database not initialized.[/yellow]")
+        return
+
+    report = recompute_fact_status(db_manager, apply=apply_changes)
+    for change in report.changes:
+        console.print(
+            f"{change.fact_id[:8]} {change.old} -> [bold]{change.new}[/bold]  "
+            f"[dim]{change.vendor}[/dim]"
+        )
+    transitions: dict[tuple[str, str], int] = {}
+    for change in report.changes:
+        key = (change.old, change.new)
+        transitions[key] = transitions.get(key, 0) + 1
+    for (old, new), n in sorted(transitions.items()):
+        console.print(f"  {old} -> {new}: {n}")
+    verb = "Updated" if report.applied else "Would update"
+    console.print(
+        f"\n{verb} [bold]{len(report.changes)}[/bold] of {report.checked} fact(s)."
+    )
+    if not apply_changes and report.changes:
+        console.print("[dim]Dry-run only. Re-run with --apply to write them.[/dim]")
 
 
 @facts.command("duplicate-photos")
@@ -518,25 +626,25 @@ def facts_dedup(apply_changes: bool) -> None:
     "--max-distance",
     type=int,
     default=None,
-    help="Max perceptual-hash Hamming distance (default: 6). Higher = looser.",
+    help="Max photo-hash Hamming distance of a candidate pair (default: 6).",
 )
 @click.option(
     "--all",
     "show_all",
     is_flag=True,
     default=False,
-    help="Also list groups already collapsed into one cloud (benign).",
+    help="Also list pairs already collapsed into one cloud (benign).",
 )
 def facts_duplicate_photos(max_distance: int | None, show_all: bool) -> None:
-    """List near-duplicate document PHOTOS by perceptual hash (read-only).
+    """List pairs of document photos of one receipt (read-only).
 
-    Surfaces re-ingested or alternate-resolution copies of the same receipt
-    straight from documents.perceptual_hash, so a duplicate is flagged even when
-    the two scans' extractions diverged and their facts never matched on
-    amount+date. By default only actionable groups (spanning multiple clouds, or
-    with unassigned documents) are shown; pass --all to include benign groups
-    already merged into one cloud. Detects near-identical images, not a fresh
-    re-shoot from a different angle.
+    A pair is a candidate when the photo hashes are close (or the files are
+    identical) and is reported only when the two stored OCR readings agree on
+    total, date, time and the receipt's numbers. A photo-hash match alone is
+    not evidence: different receipts photographed on white paper collide. Pairs
+    are never chained into groups. By default only actionable pairs (spanning
+    several clouds, or with an unassigned document) are shown; pass --all to
+    include pairs already merged into one cloud.
     """
     from alibi.clouds.dedup import PHASH_MAX_DISTANCE, find_duplicate_photos
 
@@ -551,7 +659,7 @@ def facts_duplicate_photos(max_distance: int | None, show_all: bool) -> None:
 
     if not shown:
         console.print(
-            f"[green]No duplicate-photo groups[/green] within distance {distance}"
+            f"[green]No duplicate-photo pairs[/green] within distance {distance}"
             + ("" if show_all else " (use --all to include already-merged groups).")
         )
         return
@@ -563,7 +671,7 @@ def facts_duplicate_photos(max_distance: int | None, show_all: bool) -> None:
             if grp.collapsed_together
             else f"[yellow]{n_clouds or 'no'} cloud(s)[/yellow]"
         )
-        console.print(f"\nDuplicate-photo group ({len(grp.documents)} docs, {tag}):")
+        console.print(f"\nDuplicate-photo pair ({tag}; {grp.evidence}):")
         for doc in grp.documents:
             cloud = doc.cloud_id[:8] if doc.cloud_id else "unassigned"
             fact = f" fact={doc.fact_id[:8]}" if doc.fact_id else ""
@@ -572,7 +680,7 @@ def facts_duplicate_photos(max_distance: int | None, show_all: bool) -> None:
 
     actionable = sum(1 for g in shown if not g.collapsed_together)
     console.print(
-        f"\n[bold]{len(shown)}[/bold] group(s) shown; "
+        f"\n[bold]{len(shown)}[/bold] pair(s) shown; "
         f"[bold]{actionable}[/bold] span multiple clouds (likely un-merged dupes). "
         "[dim]Merge with `lt facts dedup` or move bundles via correction.[/dim]"
     )

@@ -14,7 +14,8 @@ Privacy note: sends only OCR text (no images, no file paths).
 from __future__ import annotations
 
 import logging
-from typing import Any
+import re
+from typing import Any, cast
 
 from pydantic import BaseModel, Field
 
@@ -43,7 +44,7 @@ class LineItemExtraction(BaseModel):
     )
     unit_price: float | None = Field(
         default=None,
-        description="Price per unit including VAT (gross price as printed on receipt). Do NOT calculate net price from total and VAT rate.",
+        description="Price per unit exactly as printed on the line (VAT-inclusive where the receipt includes VAT in its prices, pre-tax on a US receipt where sales tax is added at the bottom). Do NOT calculate net price from total and VAT rate and do NOT add tax to a price.",
     )
     total_price: float | None = Field(default=None, description="Line total")
     tax_rate: float | None = Field(
@@ -257,13 +258,21 @@ unit (e.g. 0.250 for 250g, 0.355 for 355ml).
 10. PACKAGED ITEMS: bare number in name (e.g. "Milk 500") typically means grams. \
 Extract unit_raw="g", unit_quantity=500.
 11. VAT SUMMARY: Extract percentage rates (5.00, 19.00), NOT category codes.
-12. vendor_vat is VAT registration, vendor_tax_id is separate TIC/TIN number.
+12. vendor_vat is VAT registration, vendor_tax_id is separate TIC/TIN number. A \
+US document has no VAT number (vendor_vat null; an EIN is vendor_tax_id).
 13. Use null for any field that is not visible or unclear.
 14. Include ALL line items, even if some fields are missing.
 15. DISCOUNTS: a discount/refund row reduces the bill — give it a NEGATIVE \
 total_price (e.g. -1.35) and include it as a line item, so the sum of all \
 total_price values equals the printed total. There is one Amount-column entry \
-per row, so the number of line items should match the number of amount lines."""
+per row, so the number of line items should match the number of amount lines.
+16. US DOCUMENTS (US state and ZIP, $ prices, sales tax): prices are printed \
+before tax and the sales tax is the tax field with its rate (tax_type sales_tax), \
+not a line item; subtotal + tax (+ tip) = total. Numeric dates are month-first \
+(12/05/2026 is 2026-12-05). A letter after a price (T, F, N) is a tax flag, not \
+part of the name. A suggested-tip table ("18% $6.57 20% $7.30") is neither an \
+item nor a tip; a Tip or "Gratuity included" row that is part of the total is a \
+line item."""
 
 
 # ---------------------------------------------------------------------------
@@ -449,23 +458,52 @@ def extract_from_image_gemini(
 
         image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
 
-        response = client.models.generate_content(
-            model=resolved_model,
-            contents=[image_part, prompt],  # type: ignore[arg-type]
-            config=types.GenerateContentConfig(
-                system_instruction=_VISION_SYSTEM_PROMPT,
-                response_mime_type="application/json",
-                response_schema=extraction_model,
-                temperature=0.1,
-                # Disable thinking: 2.5-flash otherwise spends the output
-                # budget on reasoning tokens, truncating the JSON to
-                # unparseable fragments. Extraction needs no chain-of-thought.
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
-                max_output_tokens=_get_max_output_tokens(),
-            ),
-        )
+        def _call() -> dict[str, Any]:
+            response = client.models.generate_content(
+                model=resolved_model,
+                contents=[image_part, prompt],  # type: ignore[arg-type]
+                config=types.GenerateContentConfig(
+                    system_instruction=_VISION_SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                    response_schema=extraction_model,
+                    temperature=0.1,
+                    # Disable thinking: 2.5-flash otherwise spends the output
+                    # budget on reasoning tokens, truncating the JSON to
+                    # unparseable fragments. Extraction needs no chain-of-thought.
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                    max_output_tokens=_get_max_output_tokens(),
+                ),
+            )
+            return _parse_response(response, extraction_model)
 
-        result = _parse_response(response, extraction_model)
+        # The model sometimes fills one field with a run of blank lines until
+        # the output budget ends, dropping every field after it or leaving
+        # unparseable JSON (a Greek LIDL receipt: 2 of 4 identical calls).
+        # The same request usually reads cleanly the next time: one retry.
+        try:
+            result = _call()
+        except GeminiExtractionError as e:
+            logger.warning(
+                "Gemini vision reply unreadable for %s (%s); retrying once",
+                path.name,
+                e,
+            )
+            result = _call()
+        if _is_degenerate(result):
+            logger.warning(
+                "Gemini vision returned a whitespace run for %s; retrying once",
+                path.name,
+            )
+            try:
+                retry = _call()
+            except Exception as e:  # keep the first, parseable reply
+                logger.warning("Gemini vision retry failed for %s: %s", path.name, e)
+                retry = None
+            if retry is not None and (
+                not _is_degenerate(retry) or _filled(retry) > _filled(result)
+            ):
+                result = retry
+        result = cast(dict[str, Any], _strip_whitespace_runs(result))
         result["_pipeline"] = "gemini_vision"
         return result
 
@@ -567,6 +605,52 @@ def structure_ocr_texts_gemini(
 # ---------------------------------------------------------------------------
 # Response parsing
 # ---------------------------------------------------------------------------
+
+
+# A string value holding this many whitespace characters in a row is the
+# model looping on blank lines, not text printed on the document.
+_WHITESPACE_RUN = re.compile(r"\s{20,}")
+
+
+def _string_values(value: Any) -> list[str]:
+    """Every string inside a parsed extraction (nested dicts and lists)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _string_values(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _string_values(v)]
+    return []
+
+
+def _is_degenerate(result: dict[str, Any]) -> bool:
+    """A reply in which some field is a long run of whitespace."""
+    return any(_WHITESPACE_RUN.search(s) for s in _string_values(result))
+
+
+def _filled(result: dict[str, Any]) -> int:
+    """Fields with a value, plus line items: the fuller of two bad replies wins."""
+    n = sum(1 for v in result.values() if v not in (None, "", [], {}))
+    return n + len(result.get("line_items") or [])
+
+
+def _strip_whitespace_runs(value: Any) -> Any:
+    """Collapse whitespace runs left in a reply the retry did not clean."""
+    if isinstance(value, str):
+        return _WHITESPACE_RUN.sub(" ", value).strip()
+    if isinstance(value, dict):
+        cleaned = {k: _strip_whitespace_runs(v) for k, v in value.items()}
+        # A field that was only whitespace is dropped, not kept as "".
+        return {
+            k: v
+            for k, v in cleaned.items()
+            if not (
+                isinstance(v, str) and not v and isinstance(value[k], str) and value[k]
+            )
+        }
+    if isinstance(value, list):
+        return [_strip_whitespace_runs(v) for v in value]
+    return value
 
 
 def _parse_response(
