@@ -601,14 +601,17 @@ class TestCleanupDuplicates:
             "INSERT INTO atoms (id, document_id, atom_type, data) "
             "VALUES ('a2', 'd2', 'item', '{}')"
         )
+        # The copy with the later id is dropped. The original's id is a random
+        # UUID (hex), so the duplicate's id must sort after any of them: with
+        # 'dup', a UUID starting with e or f sorted later and was dropped instead.
         conn.execute(
             "INSERT INTO fact_items (id, fact_id, atom_id, name, total_price, quantity) "
-            "VALUES ('dup', ?, 'a2', ?, ?, 1)",
+            "VALUES ('zz-dup', ?, 'a2', ?, ?, 1)",
             (row["fact_id"], row["name"], row["total_price"]),
         )
         conn.commit()
         drops = _cross_document_duplicates(db)
-        assert [d[0] for d in drops] == ["dup"]
+        assert [d[0] for d in drops] == ["zz-dup"]
 
     def test_every_deletion_has_an_event(
         self, db: DatabaseManager, tmp_path: Path
