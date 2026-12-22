@@ -336,7 +336,7 @@ class TestConfigCloudEnrichmentModel:
     ) -> None:
         monkeypatch.setenv("ALIBI_TESTING", "1")
         config = Config()
-        assert config.cloud_enrichment_model == "claude-sonnet-5-5"
+        assert config.cloud_enrichment_model == "claude-sonnet-5-6"
 
     def test_cloud_enrichment_model_from_env(
         self, monkeypatch: pytest.MonkeyPatch
@@ -425,8 +425,11 @@ class TestGetModel:
         ].get("json")
         assert sent_json["model"] == "claude-haiku-5-5"
 
-    def test_opus_5_5_uses_effort_not_disabled_thinking(self) -> None:
-        """Opus 5.5 400s on thinking disabled at any effort — must use effort instead."""
+    @pytest.mark.parametrize(
+        "model", ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"]
+    )
+    def test_always_thinking_models_use_effort(self, model: str) -> None:
+        """These models 400 on thinking disabled or between_tools — effort only."""
         import json as _json
 
         from alibi.enrichment.cloud_enrichment import infer_cloud_brand_category
@@ -449,15 +452,16 @@ class TestGetModel:
             infer_cloud_brand_category(
                 [{"idx": 1, "name": "Widget"}],
                 api_key="test-key",
-                model="claude-opus-5-5",
+                model=model,
             )
 
         sent_json = mock_post.call_args.kwargs.get("json") or mock_post.call_args[
             1
         ].get("json")
-        assert sent_json["model"] == "claude-opus-5-5"
+        assert sent_json["model"] == model
         assert "thinking" not in sent_json
         assert sent_json["output_config"] == {"effort": "low"}
+        assert sent_json["max_tokens"] == 4096
 
     def test_infer_reads_text_block_after_leading_thinking_block(self) -> None:
         """A response starting with a thinking block must not be mistaken for text."""

@@ -198,7 +198,7 @@ class Config(BaseSettings):
     # Cloud enrichment (Anthropic API)
     cloud_enrichment_enabled: bool = Field(default=False)
     anthropic_api_key: Optional[str] = Field(default=None)
-    cloud_enrichment_model: str = Field(default="claude-sonnet-5-5")
+    cloud_enrichment_model: str = Field(default="claude-sonnet-5-6")
     llm_enrichment_timeout: float = Field(default=60.0)
 
     # Jev category review (Typesafe /v1/systemone), off by default. Reviews
