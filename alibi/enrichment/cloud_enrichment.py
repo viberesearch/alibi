@@ -33,14 +33,18 @@ _ENRICHMENT_SOURCE = "cloud_api"
 # Default model — cheapest/fastest Haiku model for initial enrichment
 _DEFAULT_MODEL = "claude-haiku-5-5"
 
-# Claude Opus 5.5 always thinks — `thinking: {"type": "disabled"}` 400s at
-# every effort level, and so does Sonnet 5.5 (its lowest setting is
-# `thinking: {"type": "between_tools"}`). Haiku 5.5 (at its default effort
-# `medium`), Sonnet 5 and any legacy override still accept disablement.
-# Detected by prefix so an operator can still override
-# `cloud_enrichment_model` to an older Opus or Sonnet without tripping the
-# 5.5-only branches.
-_OPUS_5_5_PREFIX = "claude-opus-5-5"
+# Claude Opus 5.5, Opus 5.6 and Sonnet 5.6 always think — `thinking:
+# {"type": "disabled"}` 400s at every effort level. Sonnet 5.5 rejects it too,
+# but accepts `thinking: {"type": "between_tools"}` (a 400 on Sonnet 5.6).
+# Haiku 5.5 (at its default effort `medium`), Sonnet 5 and any legacy override
+# still accept disablement. Detected by prefix so an operator can still
+# override `cloud_enrichment_model` to an older Opus or Sonnet without
+# tripping the newer branches.
+_ALWAYS_THINKING_PREFIXES = (
+    "claude-opus-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+)
 _SONNET_5_5_PREFIX = "claude-sonnet-5-5"
 
 # Anthropic Messages API endpoint
@@ -136,10 +140,10 @@ def _get_model() -> str:
 def _thinking_request_fields(model: str) -> dict[str, Any]:
     """Thinking/effort fields for the Messages API request, by model.
 
-    Claude Opus 5.5 rejects `thinking: {"type": "disabled"}` at every
-    effort level (400 invalid_request_error) — thinking is always on for
-    that model, so effort is the only lever. This is a high-volume,
-    latency-sensitive enrichment path, so it gets adaptive thinking capped
+    Claude Opus 5.5, Opus 5.6 and Sonnet 5.6 reject `thinking: {"type":
+    "disabled"}` at every effort level (400 invalid_request_error) — thinking
+    is always on for them, so effort is the only lever. This is a high-volume,
+    latency-sensitive enrichment path, so they get adaptive thinking capped
     at `low` effort. Claude Sonnet 5.5 also rejects `disabled`; its lowest
     setting is `{"type": "between_tools"}` (no other fields), which only
     thinks between tool calls, so this tool-free request gets no thinking
@@ -147,7 +151,7 @@ def _thinking_request_fields(model: str) -> dict[str, Any]:
     `medium`, Sonnet 5, and any legacy override) accepts explicit disablement, which keeps the
     response to a single text block with no thinking-token cost.
     """
-    if model.startswith(_OPUS_5_5_PREFIX):
+    if model.startswith(_ALWAYS_THINKING_PREFIXES):
         return {"output_config": {"effort": "low"}}
     if model.startswith(_SONNET_5_5_PREFIX):
         return {"thinking": {"type": "between_tools"}}
@@ -157,7 +161,7 @@ def _thinking_request_fields(model: str) -> dict[str, Any]:
 def _extract_text_block(content: list[dict[str, Any]]) -> str | None:
     """Return the text of the first `type: "text"` block, or None.
 
-    Claude Opus 5.5 always emits thinking first, so a response can begin
+    Models with always-on thinking can emit it first, so a response can begin
     with one or more `thinking` blocks even under `display: "omitted"`
     (empty `thinking` text) — reading `content[0]` unconditionally would
     grab the wrong block. Models sent through the disabled-thinking branch
@@ -216,11 +220,11 @@ def infer_cloud_brand_category(
     try:
         import httpx
 
-        # Opus 5.5 always thinks and thinking counts toward max_tokens, so
-        # give it extra headroom; every other model here runs with thinking
+        # Always-on thinking counts toward max_tokens, so those models get
+        # extra headroom; every other model here runs with thinking
         # disabled, where 2048 has always covered this short JSON reply.
         max_output_tokens = (
-            4096 if resolved_model.startswith(_OPUS_5_5_PREFIX) else 2048
+            4096 if resolved_model.startswith(_ALWAYS_THINKING_PREFIXES) else 2048
         )
 
         response = httpx.post(
@@ -536,9 +540,9 @@ def refine_categories_by_cloud(
             import httpx
 
             # Same contract as infer_cloud_brand_category: thinking/effort
-            # picked per model, headroom for Opus 5.5's always-on thinking.
+            # picked per model, headroom for always-on thinking.
             max_output_tokens = (
-                4096 if resolved_model.startswith(_OPUS_5_5_PREFIX) else 2048
+                4096 if resolved_model.startswith(_ALWAYS_THINKING_PREFIXES) else 2048
             )
 
             response = httpx.post(
