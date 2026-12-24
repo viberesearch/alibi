@@ -127,7 +127,6 @@ accepts items that add up to the total less the sales tax.
 - A photo of several checks that prints no sum of them keeps the first check only.
 - A Canadian `25/11/26` with no other date on the slip is read as the later past date
   (25 November 2026), so a slip more than a year old may get the wrong year.
-- A flag glued to the price (`$5.00FP`) is not split off.
 
 ## Canada (round 9)
 
@@ -140,14 +139,14 @@ A Canadian receipt (`CA` by the rules above) goes through the same item and tax 
   the same tax still add up).
 - A receipt that prints a euro, a pound or a French TVA is not read this way, even when a bare
   `TPS` line made its country `CA`.
-- `TVO` is a misread `TVQ`.
+- `TVO` is a misread `TVQ`. `EXEMPLE SERVICE/TIP(15%)` rows are a suggested-tip table.
 - Dates (`canadian_date`): terminals print the year first (`26/04/22` is 22 April 2026), tills
   mostly the month first (`04/05/2026` is 5 April), some the day first. An impossible or future
   reading is dropped, and another date printed on the document that has one reading only
   (`le 4 mai 2026`, `2026-05-04`) decides. A date the model misread is corrected from the text;
   a YAML date is never touched. A return-by or expiry date is no evidence.
 - `ON, L7G 1A1`: a comma between province and postal code is accepted.
-- A tax flag after the price is not part of the name: `$20.00 FP` (Quebec), `$5.99 -HST`.
+- A tax flag after the price is not part of the name: `$20.00 FP`, `$20.00FP` (Quebec), `$5.99 -HST`.
   `SOUS-TOTAL` is the subtotal; a count `1x` before a restaurant row is the quantity.
 - `Total $10.00 / H.S.T. $1.30 / Sale Total $11.30`: a total printed after tax rows that is the
   earlier total plus those rows is the total, the earlier one the subtotal (`Balance Due $0.00`

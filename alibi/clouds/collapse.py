@@ -1366,7 +1366,9 @@ def _extract_items(
             item.confirmed_fields = list(confirmed)
             if "category_path" in confirmed:
                 item.category_path = confirmed["category_path"]
-                if not item.category and "category" not in confirmed:
+                # The flat category is the path's leaf, unless a person
+                # confirmed that one too: a machine's older guess never stays.
+                if "category" not in confirmed:
                     item.category = leaf_of(confirmed["category_path"]).title()
             if "comparable_name" in confirmed:
                 item.comparable_name = confirmed["comparable_name"]

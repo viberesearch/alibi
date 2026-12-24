@@ -55,7 +55,11 @@ def _rows(text: str) -> list[tuple[Any, ...]]:
         ("CARD NO 400000 5678", "5678", "5678"),
         ("VISA CREDIT\n4000 0012 3456 5678", "5678", "5678"),
         ("Interac 4500 5678", "5678", "5678"),
-        ("no digits here", "5678", "5678"),  # nothing to check against
+        ("no digits here", "5678", "5678"),
+        ("VISA-CREDIT CB30 10,00", "CB30", None),  # a misread, no four digits
+        ("VISA ****4321", "CB30", "4321"),
+        ("DEBIT CARD 0045 APPROVED", "45", "0045"),  # lost its zeros
+        ("VISA ****4321\nMC ****0123", "123", "0123"),  # nothing to check against
     ],
 )
 def test_card_digits_come_from_a_card(text: str, model: str, kept: str | None) -> None:
@@ -153,6 +157,51 @@ def test_invoice_row_with_the_vat_amount(tail: str) -> None:
     assert ("Mixing Bowl T6 - 40210", 120.0) not in _rows(
         text.replace("19.16", "17.16")
     )
+
+
+def test_a_flag_glued_to_the_price_and_example_tips() -> None:
+    text = (
+        "RESTO SAMPLE\nQuebec, QC G1K 4G8\n2026-05-02 14:32\n"
+        "1 SOUPE $14.00FP\n2 THE/TISANE $6.00FP\nSOUS-TOTAL $20.00\n"
+        "EXEMPLE SERVICE/TIP(15%) $3.00\nEXEMPLE SERVICE/TIP(20%) $4.00\n"
+        "TPS $1.00\nTVQ $2.00\nTOTAL $23.00\n"
+    )
+    data = _parse(text)
+    assert _rows(text) == [("SOUPE", 14.0), ("THE/TISANE", 6.0)]
+    assert (data["subtotal"], data["tax"], data["total"]) == (20.0, 3.0, 23.0)
+
+
+def test_a_number_that_belongs_to_the_name() -> None:
+    text = (
+        "CASSE-CROUTE SAMPLE\nQuebec, QC G1K 4G8\n2026-05-02 14:32\n"
+        "1 POUTINE $12.00FP\n2 THE $6.00FP\n7 UP $3.50FP\n3 MUSKETEERS $1.99FP\n"
+        "6 BAGELS $5.99FP\nBIERE\n2 @ $3.00 $6.00FP\n"
+        "SOUS-TOTAL $35.48\nTPS $1.77\nTVQ $3.54\nTOTAL $40.79\n"
+    )
+    items = [
+        (i["name"], i["quantity"], i["total_price"]) for i in _parse(text)["line_items"]
+    ]
+    assert items == [
+        ("POUTINE", 1, 12.0),
+        ("THE", 2, 6.0),
+        ("7 UP", 1, 3.5),
+        ("3 MUSKETEERS", 1, 1.99),
+        ("6 BAGELS", 1, 5.99),
+        ("BIERE", 2, 6.0),
+    ]
+
+
+def test_an_item_named_example_is_no_tip_table() -> None:
+    text = (
+        "EPICERIE SAMPLE\n505 RUE PRINCIPALE\nQUEBEC, QC G1K 4G8\n2026-05-02 14:32\n"
+        "Example Service Kit 20% off 9.00\nSOUS-TOTAL 9.00\nTPS 0.45\nTVQ 0.90\nTOTAL 10.35\n"
+    )
+    data = _parse(text)
+    assert (_rows(text), data["subtotal"]) == (
+        [("Example Service Kit 20% off", 9.0)],
+        9.0,
+    )
+    assert data["vendor_address"].startswith("505 RUE PRINCIPALE")
 
 
 def test_tvo_is_a_misread_tvq() -> None:

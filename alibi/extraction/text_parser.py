@@ -642,16 +642,22 @@ def finalize_card(extracted: dict[str, Any], ocr_text: str | None) -> None:
     payment word (brand, PAN, debit) on the line or the one above, or as the end
     of a full card number (15 digits or more, or first six and last four) under a
     card label, and also when it does not print them at all (nothing to check
-    against). Otherwise the parser's own reading of the
-    card replaces them, or the field is dropped.
+    against). Otherwise, and when the value has no four digits at all, the parser's
+    own reading of the card replaces it, or the field is dropped.
     """
     if not isinstance(extracted, dict) or not ocr_text:
         return
-    digits = re.sub(r"\D", "", str(extracted.get("card_last4") or ""))[-4:]
-    if len(digits) < 4:
+    value = str(extracted.get("card_last4") or "").strip()
+    if not value:
         return
-    printed = False
-    for m in re.finditer(rf"{digits}(?!\d|-\d)", ocr_text):
+    digits = re.sub(r"\D", "", value)[-4:]
+    if value.isdigit() and len(value) < 4:  # 0045 returned as a number
+        padded = value.zfill(4)
+        if re.search(rf"(?<!\d){padded}(?!\d)", ocr_text):
+            digits = extracted["card_last4"] = padded
+    # "CB30" (a misread) has no four digits: nothing in the text can confirm it
+    printed = len(digits) < 4
+    for m in () if printed else re.finditer(rf"{digits}(?!\d|-\d)", ocr_text):
         line_start = ocr_text.rfind("\n", 0, m.start()) + 1
         prefix = ocr_text[line_start : m.start()]
         kind = _label_kind(prefix)

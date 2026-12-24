@@ -67,7 +67,7 @@ Separate from the barcode/brand cascade above, a family of decoupled, local-firs
 | `all` | unit, comparable_name, category, attributes | one call per vendor batch (~4x fewer round-trips), with single-field fallbacks |
 | `comparable-names` | `comparable_name` | brand/size-stripped English product type |
 | `units` | `unit`, `unit_quantity` | reads package size from the item name; recomputes `comparable_unit_price` |
-| `categorize` | `category_path` | controlled taxonomy; versioned sentinel re-selects on a taxonomy bump |
+| `categorize` | `category_path` | controlled taxonomy; versioned sentinel re-selects on a taxonomy bump. `category` is the leaf of the path: setting or confirming a path sets it too, unless `category` is confirmed itself |
 | `attributes` | `attributes` JSON facets | size / fat_pct / organic / free_range / … (+ counted-pack → per-piece) |
 | `states` | `attributes.state` | closed vocabulary (fresh / frozen / canned / dried / cured / pickled / roasted / cooked) — the within-form discriminator the unit can't express (fresh vs canned, raw vs roasted) |
 
