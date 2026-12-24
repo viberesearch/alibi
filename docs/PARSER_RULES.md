@@ -60,9 +60,31 @@ pattern priority of `_DATE_PATTERNS`; inside one pattern a `Date:`-labelled date
 - A VAT value must have five or more digits and no slash.
 - `card_last4` skips masked numbers under a `TID`, `Terminal`, `MID`, `Merchant` or
   `POS` label (`MID: *********6451` is not the card). Terminal and merchant ids need a
-  digit and four characters (`MERCHANT COPY` gives none).
+  digit and four characters (`MERCHANT COPY` gives none). Numbers under a loyalty,
+  member, bonus or club label are skipped too, masked or not.
+- `finalize_card` applies the same test to the digits a model returned: when the text
+  prints them only as a loyalty, terminal or merchant id, or as the end of a longer
+  unmasked number (`CARD NUMBER: 12345678 Maria`), they are replaced by the card the
+  text does print, or dropped.
 - A Greek, Russian or Turkish heading such as `ΦΟΡΟΛΟΓΙΚΗ ΝΟΜΙΜΗ ΑΠΟΔΕΙΞΗ` is never the
   vendor.
+
+## Bills paid in several parts
+
+`CASH 21.00 / VISA 102.18` under `TOTAL 123.18` becomes `payments`, one entry per part.
+
+- Two parts are cash (less the change, also `CHANGE DUE`) and one card. Three or more are
+  one contiguous block with one cash row, at least one card and at most gift cards
+  besides; the parts must add up to the total. Two cards without cash are not a split.
+- A card slip that pays exactly one card part joins the bill. A slip whose printed tip
+  explains the difference joins too: the purchase total is the bill plus the tip, and the
+  tip is an item. A tip that is not printed is never inferred for a split bill.
+- When photos of one bill disagree, one photo that shows the parts is enough.
+- A bill with several card parts takes one slip for each, each with its own tip. A slip
+  with another shop's name or another time does not join, even when a card part happens to
+  equal its amount.
+- Limit: slips uploaded before their bill can stay purchases of their own when there are two
+  or more (the untipped and the tipped copy, or the slips of two card parts).
 
 ## Card slips
 

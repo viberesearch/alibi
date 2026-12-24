@@ -30,11 +30,25 @@ Sales tax is added on top: items sum to the subtotal, subtotal + tax (+ tip) = t
   rates add up; the printed `TOTAL TAX` wins). The tax atom is `sales_tax` with the rate.
 - A flag after the price (`T`, `F`, `N`, Walmart's `X`, Costco's `A` / `B` / `E`) is dropped from the name. `T` items carry the
   document rate; when some item is `T`, `F` / `N` items are `exempt`.
+- Aldi prints `FA` / `NB` flags and names the classes below (`B-Taxable @7.500% 0.01`): each
+  item gets the rate of its class, the class amounts add up to the tax. A 5-7 digit article
+  number is dropped from the names when at least 80% of the rows start with one.
+- One misread digit in the tax is repaired (`Tax 5.44` for 6.44) only when the items sum to the
+  subtotal, the total is printed at least twice and no printed tip, fee, donation or coupon
+  explains the difference.
 - Review and repair know about it: `cross_validate_receipt` and the fact status accept items
   that add up to the total less the tax; `reconcile_fact` subtracts the tax and a tip.
 - Printed savings (`BOGO SAVINGS -3.50`, `COUPON 1.00-`) reduce the item above
   (`discount_amount`), as elsewhere. A deposit or fee (`CRV DEPOSIT`, bag fee, shipping and
   handling) is an item with category `adjustment > fee`, so the lines add up.
+
+## Several checks on one bill
+
+`Check #101 ... Subtotal 13.00 / Tax 1.07 / Total 14.07`, `Check #102 ... Total 16.24`, then
+`Grand Total 30.31` (`_several_checks`): the items, subtotals and taxes of all checks are kept
+and the total is the printed sum. It is read this way only when the items of every check add up
+to its subtotal and a printed total or payment equals the sum of the checks. The same check
+printed twice counts once.
 
 ## Units
 
@@ -42,7 +56,8 @@ Sales tax is added on top: items sum to the subtotal, subtotal + tax (+ tip) = t
 kg). A weighed row (`1.27 lb @ 0.79/lb 1.00`, with or without the total, the name row before
 it) gives quantity 1, `unit_quantity` 1.27 and the price per pound. `2 @ 3.99 7.98` gives
 quantity 2. `SODA 12 FL OZ` becomes 354.9 ml (no new unit type); a bare `OZ` is a weight.
-A gas receipt is one item: the grade, gallons, price per gallon, total.
+A gas receipt is one item: the grade, gallons, price per gallon, total (`GRADE SPEC-EXTRA`
+gives `Fuel Spec-Extra`). A tare row under a weighed item is skipped.
 
 ## Tips and gratuity
 
@@ -52,6 +67,8 @@ A gas receipt is one item: the grade, gallons, price per gallon, total.
 | `Tip 2.00` row on a receipt whose total includes it | An item `Tip`, category `adjustment > tip`. |
 | `Tip` row that the total does not include | Ignored (a suggestion). |
 | `Gratuity Included (18%)`, service charge, auto gratuity | An item, category `adjustment`, subcategory `service` (as the KZ service charge); stored as `adjustment > service_charge`. |
+| `Service (20.00%) 17.20` | The service charge item, as above. |
+| Closed check: `Amount Tip Payment` columns, then the settled row | Total = the payment, the tip is an item `Tip`. |
 | Card slip `TIP ____ TOTAL ____` | Total = the sale amount, no tip. |
 | Card slip `TIP 7.50 TOTAL 47.01` | Total 47.01, the printed tip is the slip's `tip`. |
 
@@ -78,6 +95,11 @@ No VAT in the USA. Identity is the name (clustering evidence only); store number
 an EIN, if printed, are evidence and never a VAT number. The prompts say so (`vendor_vat`
 null).
 
+A logo the OCR misread (`Hấbo` above `Harbor Raw Bar`) gives way to the name printed between it
+and the street address, when the logo nearly matches the first word of that name (a stray letter
+of no Western language lowers the bar). `Phở Hòa` above a tagline and `Best Buy` above `Best Buy
+Union Square` stay. A check without a printed name keeps no vendor.
+
 ## Model prompts
 
 The extraction and micro-prompt prompts no longer force VAT: `unit_price` is the price as
@@ -102,8 +124,10 @@ accepts items that add up to the total less the sales tax.
   dropped trailing zero, `1b` for `lb`, Cyrillic look-alikes in a Latin word); other misreads
   leave the fact `needs_review`.
 - A slip with no printed date has no day to join on.
-- Canadian receipts keep the existing date reading (day-first or proximity rules); only their
-  items and taxes are read as below.
+- A photo of several checks that prints no sum of them keeps the first check only.
+- A Canadian `25/11/26` with no other date on the slip is read as the later past date
+  (25 November 2026), so a slip more than a year old may get the wrong year.
+- A flag glued to the price (`$5.00FP`) is not split off.
 
 ## Canada (round 9)
 
@@ -116,6 +140,13 @@ A Canadian receipt (`CA` by the rules above) goes through the same item and tax 
   the same tax still add up).
 - A receipt that prints a euro, a pound or a French TVA is not read this way, even when a bare
   `TPS` line made its country `CA`.
+- `TVO` is a misread `TVQ`.
+- Dates (`canadian_date`): terminals print the year first (`26/04/22` is 22 April 2026), tills
+  mostly the month first (`04/05/2026` is 5 April), some the day first. An impossible or future
+  reading is dropped, and another date printed on the document that has one reading only
+  (`le 4 mai 2026`, `2026-05-04`) decides. A date the model misread is corrected from the text;
+  a YAML date is never touched. A return-by or expiry date is no evidence.
+- `ON, L7G 1A1`: a comma between province and postal code is accepted.
 - A tax flag after the price is not part of the name: `$20.00 FP` (Quebec), `$5.99 -HST`.
   `SOUS-TOTAL` is the subtotal; a count `1x` before a restaurant row is the quantity.
 - `Total $10.00 / H.S.T. $1.30 / Sale Total $11.30`: a total printed after tax rows that is the

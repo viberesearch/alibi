@@ -270,7 +270,7 @@ tip rules are in [US_RECEIPTS.md](US_RECEIPTS.md).
 - A check and its tipped card slip join one purchase, also when the slip prints only the name
   and the card block. Identity is the name; there is no VAT number.
 - Canadian receipts use the same item and tax reader (TPS/TVQ/HST/GST added on top, `FP` or
-  `-HST` after the price) and keep their dates: [US_RECEIPTS.md](US_RECEIPTS.md#canada-round-9).
+  `-HST` after the price); a slip may print the year first (`26/04/22`): [US_RECEIPTS.md](US_RECEIPTS.md#canada-round-9).
 
 ## Configuration
 

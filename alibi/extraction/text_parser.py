@@ -23,7 +23,8 @@ from datetime import date
 from typing import Any
 
 from alibi.normalizers.dates import parse_date as _parse_date
-from alibi.normalizers.jurisdiction import is_us_text
+from alibi.normalizers.dates import canadian_date
+from alibi.normalizers.jurisdiction import is_north_american_text, is_us_text
 from alibi.extraction.fiscal_receipt import apply_fiscal_receipt
 from alibi.extraction.templates import ParserHints
 from alibi.extraction.us_receipt import apply_us_receipt
@@ -224,6 +225,18 @@ def _is_generic_doc_title(value: str) -> bool:
         return True
     folded = _strip_greek_accents(low)
     return any(t in folded for t in _GENERIC_DOC_TITLES_FOLDED)
+
+
+_MONEY = r"\d+[.,]\d{2}"
+_WELCOME_TO = re.compile(r"^welcome\s+to\b[\s:!]*", re.IGNORECASE)
+# The order block of a restaurant check ("Check #26  Table 304", "Table 5"): a
+# check torn off below the header starts with it.
+_CHECK_META_LINE = re.compile(
+    r"^(?:(?:check|chk|tab|table)\s*#?|receipt\s+(?:number|no\.?)\s*:?)\s*\d+\b",
+    re.IGNORECASE,
+)
+# A terminal logo printed above the slip's own header (date, then the merchant).
+_TERMINAL_LOGO = re.compile(r"^payabl?[\s._-]*$", re.IGNORECASE)
 
 
 def _is_decoration_line(value: str) -> bool:
@@ -548,7 +561,8 @@ _CARD_TYPE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _CARD_LAST4_PATTERNS = [
-    re.compile(r"\*{3,}\s*-?\s*(\d{4})"),  # ****-7201 or ***7201
+    # ****-1234, ***1234; OCR stars ★★★1234, but not a rating ("★★★★★ 2026")
+    re.compile(r"(?:\*{3,}\s*-?\s*|★{3,})(\d{4})"),
     re.compile(r"VISA\s+(\d{4})\b"),  # VISA 7201
     re.compile(r"MASTERCARD\s+(\d{4})\b"),
     re.compile(r"<(\d{4})>"),  # <7201>
@@ -557,6 +571,16 @@ _CARD_LAST4_PATTERNS = [
 _AUTH_CODE_PATTERN = re.compile(
     r"AUTH(?:ORISATION|ORIZATION)?\.?\s*(?:NO\.?|CODE)?:?\s*(\w+)", re.IGNORECASE
 )
+# The code itself: "Auth. Code: 100200", "Approval Code 100300", "Auth # 100400".
+# It has a digit, so "Authorization Approved" and "AUTHORIZATION MODE:" are none.
+_AUTH_CODE_VALUE = re.compile(
+    r"\b(?:AUTH(?:ORI[SZ]ATION)?|APPROVAL)\.?[ \t]*"
+    # the code may stand on the line under an explicit label
+    r"(?:(?:NO\b\.?|CODE|#)[ \t]*:?[ \t]*\n[ \t]*(?=\w{4,8}\b)"
+    r"|(?:NO\b\.?|CODE|#)?[ \t]*:?[ \t]*)"
+    r"(?=\w*\d)(\w+)\b(?![/.\-:]\d)",
+    re.IGNORECASE,
+)
 _TERMINAL_ID_PATTERN = re.compile(r"TERMINAL\s*(?:ID)?:?\s*([\w\-]+)", re.IGNORECASE)
 _MERCHANT_ID_PATTERN = re.compile(
     r"(?:\bMERCHANT\s*(?:ID|NO\.?|NUMBER)?|\bMID)\s*:?\s*([\w\-]+)",
@@ -564,12 +588,99 @@ _MERCHANT_ID_PATTERN = re.compile(
 )
 # Labels that tag a masked number as a terminal/merchant id, not the card.
 _ID_LABEL = re.compile(
-    r"\b(?:TID|MID|TERMINAL|MERCHANT|POS|ТЕРМИНАЛ|ТЕРМ)\b", re.IGNORECASE
-)
-_CARD_LABEL = re.compile(
-    r"\b(?:PAN|CARD|VISA|MASTER\s*CARD|MAESTRO|AMEX|MIR|КАРТА|МИР|ΚΑΡΤΑ)\b",
+    r"\b(?:TID|MID|TERMINAL|MERCHANT(?!\s+COPY)|POS(?!\s+(?:PURCHASE|SALE))"
+    r"|ТЕРМИНАЛ|ТЕРМ)\b",
     re.IGNORECASE,
 )
+# A word only a payment card carries; plain "CARD" may be a loyalty card.
+_PAYMENT_CARD = re.compile(
+    r"\b(?:PAN|VISA|MASTER\s*CARD|MC|MAESTRO|AMEX|AMERICAN\s*EXPRESS|DINERS|MIR|МИР"
+    r"|INTERAC|TROY|CREDIT|DEBIT)\b",
+    re.IGNORECASE,
+)
+_CARD_LABEL = re.compile(
+    _PAYMENT_CARD.pattern + r"|\b(?:CARD|KART|КАРТА|ΚΑΡΤΑ)\b", re.IGNORECASE
+)
+
+
+# A loyalty or gift number is no payment card, masked or not. A payment word after
+# it ("Member VISA ****1234", "Gift/Credit Card") names the card again. "Bonus" is
+# left out: it is a Turkish card brand.
+_LOYALTY_LABEL = re.compile(
+    r"\b(?:loyalty|member(?:ship)?|rewards?|points|gift|club\s+card)\b"
+    r"|\bбонус\w*|\bлояльност\w*|\bπιστότητας\b|\bμέλους\b",
+    re.IGNORECASE,
+)
+
+
+def _label_kind(prefix: str) -> str | None:
+    """What the text before a number on its line says the number is: ``"id"``
+    (terminal, merchant), ``"loyalty"``, ``"card"`` or None (no label)."""
+    loyalty = [m.end() for m in _LOYALTY_LABEL.finditer(prefix)]
+    if loyalty and not _PAYMENT_CARD.search(prefix, loyalty[-1]):
+        return "loyalty"
+    labels = [(x.start(), "id") for x in _ID_LABEL.finditer(prefix)] + [
+        (x.start(), "card") for x in _CARD_LABEL.finditer(prefix)
+    ]
+    return max(labels)[1] if labels else None
+
+
+# The printed number a reading ends with, with the mask before its digits.
+_MASK_BEFORE = re.compile(r"(?:[*•★☆●∗＊]|[xXхХ#]{2,}|\.{3,})[\s-]*$")
+_LONG_NUMBER_BEFORE = re.compile(r"\d(?:[ -]?\d)*[ -]?$")
+# "4000 00 1234": the first six digits and the last four, the mask lost in OCR
+_BIN_BEFORE = re.compile(r"(?<!\d)(?<!\d[ -])[2-6]\d{3} ?\d{2} +$")
+
+
+def finalize_card(extracted: dict[str, Any], ocr_text: str | None) -> None:
+    """Drop card digits the model took from a number that is not the card.
+
+    A till prints the customer's loyalty number as ``CARD NUMBER: 12345678``
+    and a slip prints ``TID: *****9876``; the model returns their last four
+    digits as ``card_last4``, which then looks like a second payment card. The
+    digits are kept when the text prints them masked, alone (four digits), under a
+    payment word (brand, PAN, debit) on the line or the one above, or as the end
+    of a full card number (15 digits or more, or first six and last four) under a
+    card label, and also when it does not print them at all (nothing to check
+    against). Otherwise the parser's own reading of the
+    card replaces them, or the field is dropped.
+    """
+    if not isinstance(extracted, dict) or not ocr_text:
+        return
+    digits = re.sub(r"\D", "", str(extracted.get("card_last4") or ""))[-4:]
+    if len(digits) < 4:
+        return
+    printed = False
+    for m in re.finditer(rf"{digits}(?!\d|-\d)", ocr_text):
+        line_start = ocr_text.rfind("\n", 0, m.start()) + 1
+        prefix = ocr_text[line_start : m.start()]
+        kind = _label_kind(prefix)
+        if kind not in ("id", "loyalty"):
+            tail = prefix[-40:]  # a printed number is shorter; bounds the search
+            number = _LONG_NUMBER_BEFORE.search(tail)
+            if _MASK_BEFORE.search(tail) or not number:
+                return
+            above = ocr_text[: max(line_start - 1, 0)].rsplit("\n", 1)[-1]
+            bare = not re.search(r"[^\W\d_]", prefix)
+            if _PAYMENT_CARD.search(prefix) or (bare and _PAYMENT_CARD.search(above)):
+                return
+            full = len(re.sub(r"\D", "", number.group())) >= 11
+            if kind == "card" and (full or _BIN_BEFORE.search(tail)):
+                return
+        printed = True
+    if not printed:
+        return
+    card = _find_card_last4(ocr_text)
+    if card:
+        extracted["card_last4"] = card
+    else:
+        extracted.pop("card_last4", None)
+
+
+def finalize_reading(extracted: dict[str, Any], ocr_text: str | None) -> None:
+    """The checks against the printed text every extraction path ends with."""
+    finalize_time(extracted, ocr_text)
+    finalize_card(extracted, ocr_text)
 
 
 def _find_card_last4(raw_text: str) -> str | None:
@@ -577,7 +688,8 @@ def _find_card_last4(raw_text: str) -> str | None:
 
     Slips print "Terminal ID: *****6247" above "PAN: ****5679". A masked
     number is skipped when the nearest label before it is a terminal/merchant
-    label; numbers under a card label win over unlabelled ones.
+    label, or its line names a loyalty card; numbers under a card label win
+    over unlabelled ones.
     """
     for pat in _CARD_LAST4_PATTERNS:  # pattern priority, as before
         neutral: str | None = None
@@ -585,11 +697,8 @@ def _find_card_last4(raw_text: str) -> str | None:
             # The label is on the line where the match starts; the digits may
             # follow on the next line ("PAN:************" then "5985").
             prefix = raw_text[raw_text.rfind("\n", 0, m.start()) + 1 : m.start(1)]
-            labels = [(x.start(), "id") for x in _ID_LABEL.finditer(prefix)] + [
-                (x.start(), "card") for x in _CARD_LABEL.finditer(prefix)
-            ]
-            kind = max(labels)[1] if labels else None
-            if kind == "id":
+            kind = _label_kind(prefix)
+            if kind in ("id", "loyalty"):
                 continue
             if kind == "card":
                 return m.group(1)
@@ -715,6 +824,10 @@ _TIC_VARIANT = re.compile(
     re.IGNORECASE,
 )
 
+# A payabl. slip prints the company number and the TIC with no label:
+# "HE123456 12123456P" (the TIC of a company is 12 + its number + a letter).
+_HE_TIC_LINE = re.compile(r"^HE\s?(\d{6})\s+(12\1[A-Z])$")
+
 # Tax ID patterns (income tax / general tax identification)
 # US employer identification number (EIN): "EIN: 12-3456789", "Fed ID 12-3456789",
 # "Federal Tax ID 123456789". Kept as the vendor's tax id (evidence), never as a
@@ -743,12 +856,12 @@ _TAX_ID_PATTERNS = [
         re.IGNORECASE,
     ),
     # CY: TIC (Tax Identification Code)
-    re.compile(r"TIC\s*(?:NO\.?|NUMBER)?\s*:?\s*([\w-]{5,})", re.IGNORECASE),
-    re.compile(r"T\.?I\.?C\.?\s*:?\s*([\w-]{5,})", re.IGNORECASE),
+    re.compile(r"(?<!\w)TIC\s*(?:NO\.?|NUMBER)?\s*:?\s*([\w-]{5,})", re.IGNORECASE),
+    re.compile(r"(?<!\w)T\.?I\.?C\.?\s*:?\s*([\w-]{5,})", re.IGNORECASE),
     # CY: "T.T.C. No.:" variant (same as TIC)
     re.compile(r"T\.?\s*T\.?\s*C\.?\s*N[Oo]\.?\s*:?\s*([\w-]{5,})", re.IGNORECASE),
     # Generic TIN (Tax Identification Number)
-    re.compile(r"T\.?I\.?N\.?\s*:?\s*([\w-]{5,})", re.IGNORECASE),
+    re.compile(r"(?<!\w)(?:GS)?T\.?I\.?N\.?\s*:?\s*([\w-]{5,})", re.IGNORECASE),
     # Generic "Tax ID" spelled out (e.g. Cyprus restaurant slips: "Tax ID 10379360B")
     re.compile(r"Tax\s*ID\.?\s*(?:No\.?|Number)?\s*:?\s*([\w-]{5,})", re.IGNORECASE),
     # DE: Steuernummer (tax number, distinct from USt-IdNr VAT)
@@ -2056,6 +2169,56 @@ def _record_service_charge(lines: list[str], data: dict[str, Any]) -> bool:
     return False
 
 
+# A deduction that is not a discount: a payment, a refund, a rounding
+_NOT_A_DISCOUNT = re.compile(
+    r"deposit|gift|refund|round|\bpaid\b|payment|prepaid|voucher|\bchange\b",
+    re.IGNORECASE,
+)
+_ORDER_DISCOUNT_ROW = re.compile(
+    rf"^(?P<name>[^\W\d_].*?)[\s:]+[-–−]\s?(?P<amount>{_MONEY})$"
+)
+
+
+def _record_order_discount(lines: list[str], data: dict[str, Any]) -> bool:
+    """Add the discount printed between subtotal and total as a negative row.
+
+    Only when the items add up to the subtotal and the printed amount is exactly
+    what separates it from the total. True when a row was added.
+    """
+    items: list[dict[str, Any]] = data.get("line_items") or []
+    try:
+        subtotal, total = float(data["subtotal"]), float(data["total"])
+        items_sum = sum(float(i.get("total_price") or 0) for i in items)
+    except KeyError, TypeError, ValueError:
+        return False
+    gap = round(subtotal - total, 2)
+    if not items or gap <= 0 or abs(items_sum - subtotal) > 0.02:
+        return False
+    if data.get("discount"):
+        return False  # a labelled discount is already in its own field
+    for line in lines:
+        row = _ORDER_DISCOUNT_ROW.match(" ".join(line.split()))
+        if not row or abs((_parse_decimal(row.group("amount")) or 0) - gap) > 0.005:
+            continue
+        if _NOT_A_DISCOUNT.search(row.group("name")):
+            continue
+        # "Take away 20% -20% -3.00": the rate is printed twice
+        name = re.sub(r"\s*[-–−]\s*\d{1,3}\s*%$", "", row.group("name")).strip()
+        item = dict.fromkeys(items[0])
+        item.update(
+            name=name,
+            name_en="Discount",
+            quantity=1,
+            unit_price=-gap,
+            total_price=-gap,
+            category="adjustment",
+            subcategory="discount",
+        )
+        data["line_items"] = [*items, item]
+        return True
+    return False
+
+
 def _total_below_largest_item(data: dict[str, Any]) -> bool:
     """True when the total is at most half of the largest priced line."""
     try:
@@ -2311,6 +2474,10 @@ def _parse_receipt(
     if _record_service_charge(lines, data):
         item_count = len(data["line_items"])
 
+    # "Take away 20%  -2.90" between the subtotal and the total
+    if _record_order_discount(lines, data):
+        item_count = len(data["line_items"])
+
     # A total far below its own largest item is a misread (a thousands group
     # read as part of the name): do not let the footer micro-prompt skip it.
     if data.get("total") and _total_below_largest_item(data):
@@ -2490,6 +2657,11 @@ def _extract_header(
                 data["vendor_tax_id"] = _clean_vat_value(tic_variant.group(1))
                 matched_reg = True
         if not matched_reg:
+            he_tic = _HE_TIC_LINE.match(stripped)
+            if he_tic:
+                data["vendor_tax_id"] = he_tic.group(2)
+                matched_reg = True
+        if not matched_reg:
             for pat in _EIN_PATTERNS:
                 ein = pat.search(stripped)
                 if ein:
@@ -2500,7 +2672,7 @@ def _extract_header(
         if not matched_reg:
             for pat in _TAX_ID_PATTERNS:
                 tax_match = pat.search(stripped)
-                if tax_match:
+                if tax_match and any(c.isdigit() for c in tax_match.group(1)):
                     data["vendor_tax_id"] = re.sub(
                         r"\s+", " ", tax_match.group(1).strip()
                     )
@@ -2543,8 +2715,15 @@ def _extract_header(
                 address_closed = True
             continue
 
+        if vendor is None:
+            # "WELCOME TO" above the shop name, or before it on the line
+            stripped = _WELCOME_TO.sub("", stripped)
         if vendor is None and (
-            _is_generic_doc_title(stripped) or _is_decoration_line(stripped)
+            not stripped
+            or _is_generic_doc_title(stripped)
+            or _is_decoration_line(stripped)
+            or _CHECK_META_LINE.match(stripped)
+            or _TERMINAL_LOGO.match(stripped)
         ):
             continue  # a heading above the shop name, not the shop
 
@@ -2680,12 +2859,22 @@ def _numeric_date(first: str, second: str, year: str, mdy: bool) -> date | None:
 
 
 def _date_from_match(
-    fmt_type: str, match: re.Match[str], mdy: bool = False
+    fmt_type: str, match: re.Match[str], mdy: bool = False, canada: bool = False
 ) -> tuple[str, str | None] | None:
     """The ISO date (and the time printed with it) of one date-pattern match.
 
-    ``mdy`` reads ``12/05/2026`` as 5 December (a US document).
+    ``mdy`` reads ``12/05/2026`` as 5 December (a US document); ``canada`` picks
+    the order by ``canadian_date`` (dotted dates stay day-first).
     """
+    if canada and fmt_type in ("dmy_time", "dmy", "dmy2_time", "dmy2"):
+        if match.string[match.end(1)] == "/":
+            read = canadian_date(
+                match.group(1), match.group(2), match.group(3), match.string
+            )
+            if read is None:
+                return None
+            clock = match.group(4) if fmt_type.endswith("_time") else None
+            return read.isoformat(), _normalize_time(clock) if clock else None
     if fmt_type == "dmy_time":
         parsed = _numeric_date(match.group(1), match.group(2), match.group(3), mdy)
         return (parsed.isoformat(), _normalize_time(match.group(4))) if parsed else None
@@ -2721,7 +2910,10 @@ def _date_from_match(
 
 
 def _date_candidates(
-    raw_text: str, patterns: list[tuple[str, str]], mdy: bool = False
+    raw_text: str,
+    patterns: list[tuple[str, str]],
+    mdy: bool = False,
+    canada: bool = False,
 ) -> list[tuple[tuple[int, int, int], str, str | None, str]]:
     """Every date in the text as (rank, iso date, time, format), best first.
 
@@ -2734,7 +2926,7 @@ def _date_candidates(
     labelled_future: list[tuple[tuple[int, int, int], str, str | None, str]] = []
     for order, (pattern_str, fmt_type) in enumerate(patterns):
         for m in re.finditer(pattern_str, raw_text, re.IGNORECASE):
-            found = _date_from_match(fmt_type, m, mdy)
+            found = _date_from_match(fmt_type, m, mdy, canada)
             if not found:
                 continue
             iso, time = found
@@ -2784,7 +2976,9 @@ def _extract_date_time(
         hinted = [(p, f) for p, f in patterns if f == hints.date_format]
         rest = [(p, f) for p, f in patterns if f != hints.date_format]
         patterns = hinted + rest
-    candidates = _date_candidates(raw_text, patterns, mdy=is_us_text(raw_text))
+    us = is_us_text(raw_text)
+    canada = not us and is_north_american_text(raw_text)
+    candidates = _date_candidates(raw_text, patterns, mdy=us, canada=canada)
     if candidates:
         _, iso, time, fmt_type = candidates[0]
         data["date"] = iso
@@ -2868,10 +3062,66 @@ _CARD_TENDER = re.compile(
     re.IGNORECASE,
 )
 _CHANGE_TENDER = re.compile(
-    r"^\W*(?:CHANGE|MONNAIE|RENDU|ΡΕΣΤΑ|СДАЧА|PARA\s+[ÜU]ST[ÜU]|WECHSELGELD|R[ÜU]CKGELD)\b"
+    r"^\W*(?:CHANGE(?:\s+DUE)?|MONNAIE|RENDU|ΡΕΣΤΑ|СДАЧА|PARA\s+[ÜU]ST[ÜU]|WECHSELGELD|R[ÜU]CKGELD)\b"
     + _TENDER_AMOUNT,
     re.IGNORECASE,
 )
+
+
+_GIFT_TENDER = re.compile(
+    r"^\W*(?:GIFT\s*(?:CARD|CERT\w*)|(?:GIFT\s+)?VOUCHER|STORE\s+CREDIT|"
+    r"CARTE[\s-]CADEAU|ΔΩΡΟΕΠΙΤΑΓΗ|ПОДАРОЧН\w*(?:\s+КАРТ\w*)?)" + _TENDER_AMOUNT,
+    re.IGNORECASE,
+)
+_TENDER_ROWS = (
+    ("cash", _CASH_TENDER),
+    ("gift card", _GIFT_TENDER),
+    ("card", _CARD_TENDER),
+    ("change", _CHANGE_TENDER),
+)
+
+
+def _tender_row(line: str) -> tuple[str, float] | None:
+    """The payment kind and amount of a tender row ("VISA 40.00"), or None."""
+    for kind, pattern in _TENDER_ROWS:
+        m = pattern.match(line.strip())
+        if m:
+            return kind, float(m.group(1).replace(",", "."))
+    return None
+
+
+def _several_tenders(lines: list[str], total: float) -> list[dict[str, Any]] | None:
+    """The parts of a bill paid in three or more parts ("CASH 20.00 / VISA
+    50.00 / MASTERCARD 30.00"), or None.
+
+    Only rows printed one under the other count, and all of them together (the
+    cash less the change) must make the total: one cash part, one or more card
+    parts, and gift cards or vouchers.
+    """
+    block: list[tuple[str, float]] = []
+    for line in lines:
+        row = _tender_row(line)
+        if row:
+            block.append(row)
+        elif block and line.strip():
+            break
+    change = sum(a for kind, a in block if kind == "change")
+    parts = [
+        {
+            "method": kind,
+            "amount": round(a - change, 2) if kind == "cash" else a,
+        }
+        for kind, a in block
+        if kind != "change" and a > 0
+    ]
+    kinds = [p["method"] for p in parts]
+    if len(parts) < 3 or kinds.count("cash") != 1 or "card" not in kinds:
+        return None
+    if any(float(str(p["amount"])) <= 0 for p in parts):
+        return None
+    if abs(sum(float(str(p["amount"])) for p in parts) - total) > 0.02:
+        return None
+    return parts
 
 
 def _record_split_tender(lines: list[str], data: dict[str, Any]) -> None:
@@ -2881,7 +3131,8 @@ def _record_split_tender(lines: list[str], data: dict[str, Any]) -> None:
     printed total, and the card part must be smaller than the total (a card
     payment of the whole total with a cash row of 0.00 is no split). The card
     slip of such a bill prints only the card part; formation pairs it with
-    that part (``BundleSummary.split_card``).
+    that part (``BundleSummary.split_cards``). A bill paid in three or more
+    parts is read by ``_several_tenders``.
     """
     total = data.get("total")
     if total is None:
@@ -2890,17 +3141,16 @@ def _record_split_tender(lines: list[str], data: dict[str, Any]) -> None:
     start = next((i for i, ln in enumerate(lines) if _is_total_marker(ln)), None)
     if start is None:
         return
+    several = _several_tenders(lines[start + 1 :], float(total))
+    if several:
+        data["payments"] = several
+        data["payment_method"] = " + ".join(str(p["method"]) for p in several)
+        return
     found: dict[str, float] = {}
     for line in lines[start + 1 :]:
-        for kind, pattern in (
-            ("cash", _CASH_TENDER),
-            ("card", _CARD_TENDER),
-            ("change", _CHANGE_TENDER),
-        ):
-            m = pattern.match(line.strip())
-            if m and kind not in found:
-                found[kind] = float(m.group(1).replace(",", "."))
-                break
+        row = _tender_row(line)
+        if row:
+            found.setdefault(*row)
     cash = round(found.get("cash", 0.0) - found.get("change", 0.0), 2)
     card = found.get("card", 0.0)
     if cash <= 0 or card <= 0 or card >= float(total) - 0.02:
@@ -2935,7 +3185,7 @@ def _extract_payment(raw_text: str, data: dict[str, Any]) -> None:
             data["payment_method"] = "card"
 
     # Auth code
-    auth_match = _AUTH_CODE_PATTERN.search(raw_text)
+    auth_match = _AUTH_CODE_VALUE.search(raw_text)
     if auth_match:
         data["authorization_code"] = auth_match.group(1)
 
@@ -3279,6 +3529,263 @@ def _extract_item_first_columnar_items(
     return items if items else None
 
 
+# A row that prints its own arithmetic after the name. The item's other name
+# lines follow it. Price first ("SCARF 20.00 1 19% 20.00", the count may be lost
+# by the OCR), count first ("Cola 2.000 1.50 0 3.00", "CUTLET 1.000 5.30 5.30 C"),
+# or price and total only ("Latte 3.50 3.50").
+_CHECKED_ROWS = (
+    re.compile(
+        rf"^(?P<name>.*?[^\W\d_].*?)\s+(?P<up>{_MONEY})(?:\s+(?P<qty>\d{{1,3}}))?"
+        rf"\s+(?P<rate>\d{{1,2}})\s*%\s+(?P<total>{_MONEY})$"
+    ),
+    re.compile(
+        rf"^(?P<name>.*?[^\W\d_].*?)\s+(?P<qty>\d{{1,3}}[.,]\d{{3}})\s+(?P<up>{_MONEY})"
+        rf"(?:\s+0(?:[.,]00?)?)?\s*(?P<total>{_MONEY})(?:\s+(?P<code>[^\W\d_]))?$"
+    ),
+    re.compile(
+        rf"^(?P<name>.*?[^\W\d_].*?)\s+(?P<qty>\d{{1,3}})(?:\s*[@xх×])?"
+        rf"\s+(?P<up>{_MONEY})\s+(?P<total>{_MONEY})$"
+    ),
+    re.compile(
+        rf"^(?P<name>.*?[^\W\d_].*?)(?:\s+[-–—])?\s+(?P<up>{_MONEY})\s+(?P<total>{_MONEY})$"
+    ),
+)
+# An invoice row with the VAT in the price: "1 23. Mixing Bowl 120.00 19.16 19.00%"
+# (price, VAT amount, then the rate or the line amount). The number and article
+# number before the name are the table's own.
+_VAT_AMOUNT_ROW = re.compile(
+    rf"^(?:\d{{1,3}}\s+\d{{1,4}}\.\s+)?(?P<name>.*?[^\W\d_].*?)\s+(?P<up>{_MONEY})"
+    rf"\s+(?P<vat>{_MONEY})\s+(?:(?P<rate>\d{{1,2}}(?:[.,]\d{{1,2}})?)\s*%|(?P<total>{_MONEY}))$"
+)
+# Not the name of a checked row: the detail row of the name above it ("1 serv x
+# 14.50 14.50", "1 порц х"), and a fuel row, whose columns are price per litre
+# and litres.
+_NOT_A_CHECKED_NAME = re.compile(
+    r"^\d+\s*[^\W\d_]{0,5}\.?\s*[@xх×]?$|\bpump\b|\bunl(?:eaded)?\s*\d\d|\bdiesel\b",
+    re.IGNORECASE,
+)
+# A count under the rows ("Συν. Προϊόντων 1", "Items: 2"), not a name line
+_COUNT_LINE = re.compile(r"^\S{2,4}\.\s.*\d$|:\s*\d+$")
+_ZERO_LINE = re.compile(r"^0[.,]00$")
+# A menu section printed between the rows, not the rest of a name
+_SECTION_HEADING = re.compile(
+    r"^(?:starters?|appeti[sz]ers?|salads?|soups?|mains?|main courses?|sides?"
+    r"|desserts?|(?:hot |cold |soft )?drinks|beverages|food|bar|kitchen)\s*:?$",
+    re.IGNORECASE,
+)
+
+
+_PRICED_LINE = re.compile(rf"[^\W\d_]{{2}}.*\s(?P<sign>[-–−]?)\s?(?P<amount>{_MONEY})$")
+_ZERO_RATE = re.compile(r"(?<![\d.,])0(?:[.,]0+)?\s*%")
+# Tax codes are printed in Latin or in look-alike Cyrillic / Greek letters.
+_TAX_CODE_LATIN = str.maketrans("АВСЕΑΒΕ", "ABCEABE")
+
+
+# The VAT rates of the countries whose receipts are read here.
+_VAT_RATES = {3, 5, 6, 7, 8, 9, 10, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 27}
+
+
+def _vat_amount_row(line: str) -> tuple[str, float, float] | None:
+    """``(name, amount, VAT rate)`` of a row whose VAT amount is the VAT included
+    in its price at the printed rate, or at a whole rate, or None."""
+    m = _VAT_AMOUNT_ROW.match(line)
+    if not m:
+        return None
+    up, vat = _parse_decimal(m.group("up")), _parse_decimal(m.group("vat"))
+    if not up or not vat or vat >= up:
+        return None
+    if m.group("rate"):
+        rate = _parse_decimal(m.group("rate")) or 0.0
+    else:
+        if _parse_decimal(m.group("total")) != up:
+            return None
+        rate = float(round(100 * vat / (up - vat)))
+        # Nearly any small number is some whole rate of a small price, and
+        # "3.50 1.00 3.50" is a count of one.
+        if rate not in _VAT_RATES or vat == 1:
+            return None
+    if not rate or abs(up * rate / (100 + rate) - vat) > 0.011:
+        return None
+    return m.group("name").strip(), up, rate
+
+
+def _checked_row(
+    line: str, tax_map: dict[str, float] | None = None
+) -> dict[str, Any] | None:
+    """The item of a row whose count times price is its total, or whose VAT
+    amount is the VAT in its price, or None."""
+    by_vat = _vat_amount_row(line)
+    if by_vat:
+        name, amount, vat_rate = by_vat
+        return {
+            "name": name,
+            "name_en": None,
+            "quantity": 1,
+            "unit_raw": None,
+            "unit_quantity": None,
+            "unit_price": amount,
+            "total_price": amount,
+            "tax_rate": vat_rate,
+            "tax_type": None,
+            "discount": None,
+            "brand": None,
+            "barcode": None,
+            "category": None,
+        }
+    for pattern in _CHECKED_ROWS:
+        m = pattern.match(line)
+        if not m:
+            continue
+        found = m.groupdict()
+        qty = _parse_decimal(found["qty"]) if found.get("qty") else 1.0
+        up, total = _parse_decimal(found["up"]), _parse_decimal(found["total"])
+        if not qty or not up or total is None or abs(qty * up - total) > 0.011:
+            continue
+        if _NOT_A_CHECKED_NAME.search(found["name"].strip()):
+            return None
+        weighed = not _is_integer_qty(qty)
+        rate = float(found["rate"]) if found.get("rate") else None
+        if found.get("code"):
+            code = found["code"].upper().translate(_TAX_CODE_LATIN)
+            rate = (tax_map or {}).get(code)
+        return {
+            "name": found["name"].strip(),
+            "name_en": None,
+            "quantity": 1 if weighed else round(qty),
+            "unit_raw": "kg" if weighed else None,
+            "unit_quantity": qty if weighed else None,
+            "unit_price": up,
+            "total_price": total,
+            "tax_rate": rate,
+            "tax_type": None,
+            "discount": None,
+            "brand": None,
+            "barcode": None,
+            "category": None,
+        }
+    return None
+
+
+# A bare lower-case word is no sign: "iced latte" and "eBook" are whole names.
+_MID_NAME = re.compile(
+    r"[(&+]|(?:with|and|in|of|w/|mit|und|avec|et|au|aux|с|со|и|в|με|και|σε|ile|ve)\s"
+)
+
+
+def _starts_mid_name(name: str) -> bool:
+    """The text starts like the rest of a wrapped name ("with rice", "(large)")"""
+    return _MID_NAME.match(name) is not None
+
+
+def _is_name_head(line: str) -> bool:
+    """An unpriced line that can be the first half of the name below it."""
+    return (
+        len(re.findall(r"[^\W\d_]", line)) >= 3
+        and not _starts_mid_name(line)
+        and not re.search(r"\d|[:@]", line)
+        and not _is_decoration_line(line)
+        and not _SECTION_HEADING.match(line)
+        and not _is_non_item_line(line)
+        and not _is_total_marker(line)
+    )
+
+
+def _extract_checked_rows(
+    lines: list[str],
+    tax_map: dict[str, float] | None = None,
+    barcode_hint: str | None = None,
+) -> list[dict[str, Any]] | None:
+    """Items of a receipt whose rows print name, count, price and total.
+
+    The column header is often unreadable, so the arithmetic decides: every row
+    must multiply out, no other priced line may stand between the rows, and the
+    rows must add up to an amount printed on a line after them. Lines without a
+    price that follow a row continue its name, except the line above a row that
+    starts with a joining word or a bracket ("Grilled chicken" / "with rice 2 5.00 10.00"):
+    that one is the head of the row's own name. None when anything does not fit.
+    """
+    start = next(
+        (i for i, raw in enumerate(lines) if _checked_row(" ".join(raw.split()))), None
+    )
+    if start is None:
+        return None
+    above = next((ln.strip() for ln in reversed(lines[:start]) if ln.strip()), "")
+    first = _STANDALONE_BARCODE_PATTERN.match(above)
+    pending = first.group(1) if first and _is_valid_ean(first.group(1)) else None
+    barcode_first = pending is not None or barcode_hint == "before_item"
+    items: list[dict[str, Any]] = []
+    loose = False  # ``above`` is an unpriced line not yet given to a name
+    end = len(lines)
+    for i in range(start, len(lines)):
+        line = " ".join(lines[i].split())
+        if not line or _ZERO_LINE.match(line):
+            continue
+        # A total row can multiply out too ("Total 25.20 25.20").
+        if _is_total_marker(line) or _is_non_item_line(line):
+            end = i
+            break
+        barcode = _STANDALONE_BARCODE_PATTERN.match(line)
+        if barcode and _is_valid_ean(barcode.group(1)):
+            if barcode_first:
+                pending = barcode.group(1)
+            else:
+                items[-1]["barcode"] = items[-1]["barcode"] or barcode.group(1)
+            continue
+        item = _checked_row(line, tax_map)
+        if item is not None:
+            item["barcode"], pending = pending, None
+            if _starts_mid_name(item["name"]) and _is_name_head(above):
+                item["name"] = f"{above} {item['name']}"
+            elif items and loose:
+                items[-1]["name"] = f"{items[-1]['name']} {above}"
+            above, loose = "", False
+            items.append(item)
+        elif re.search(rf"[^\W\d_]{{3}}.*\d[.,]\d{{2,3}}\s+{_MONEY}", line):
+            return None  # a row that does not multiply out (a discount, a misread)
+        elif re.search(_MONEY, line) or _COUNT_LINE.search(line):
+            end = i
+            break
+        elif not _is_decoration_line(line) and not _SECTION_HEADING.match(line):
+            if loose:
+                items[-1]["name"] = f"{items[-1]['name']} {above}"
+            above, loose = line, True
+    if loose:
+        items[-1]["name"] = f"{items[-1]['name']} {above}"
+    paid = round(sum(float(i["total_price"]) for i in items), 2)
+    if paid <= 0:
+        return None
+    after = lines[end:]
+    # A priced line above the rows, or between them and the total, is an item (a
+    # bag, an offer) this layout does not cover. A row repeating the total ends them.
+    for at, raw in enumerate([*lines[:start], *after]):
+        line = " ".join(raw.split())
+        if at >= start and _is_total_marker(line) and re.search(_MONEY, line):
+            break
+        priced = _PRICED_LINE.search(line)
+        if not priced:
+            continue
+        amount = _parse_decimal(priced.group("amount")) or 0
+        if amount and priced.group("sign"):
+            return None
+        if at >= start and abs(amount - paid) < 0.005:
+            break
+        if amount and not _is_non_item_line(line):
+            return None
+    if not any(_ZERO_RATE.search(ln) for ln in after):
+        for item in items:  # "0%" on the rows only is a discount column
+            item["tax_rate"] = item["tax_rate"] or None
+    totals = [ln for ln in after if _is_total_marker(ln) and re.search(_MONEY, ln)]
+    # "TOTAL 19% 7.00" is the total of a VAT class
+    totals = [ln for ln in totals if "%" not in ln] or totals
+    for raw in totals or after:
+        for text in re.findall(rf"(?<![\d.,]){_MONEY}(?!\d)", raw):
+            if abs((_parse_decimal(text) or 0) - paid) < 0.005:
+                _strip_leading_quantities(items)
+                _strip_product_notes(items)
+                return items
+    return None
+
+
 def _extract_name_qty_amount_items(
     lines: list[str],
 ) -> list[dict[str, Any]] | None:
@@ -3441,6 +3948,11 @@ def _extract_line_items(
     col_items = _extract_columnar_table_items(lines)
     if col_items:
         return col_items
+
+    # Rows of name, count, price and total, checked against the printed total
+    checked_items = _extract_checked_rows(lines, tax_map, barcode_hint)
+    if checked_items:
+        return checked_items
 
     # Try Name-Qty-Amount table format
     nqa_items = _extract_name_qty_amount_items(lines)
@@ -4972,8 +5484,9 @@ _SLIP_TOTAL_LABEL = re.compile(
     r"^\s*(?:[^\W\d_]+/)?(?:total(?:\s+amount)?|σύνολο|συνολο|итого)\b", re.IGNORECASE
 )
 _SLIP_AMOUNT_LABEL = re.compile(
-    r"^\s*(?:(?:purchase|sale|final)\s+)?(?:[^\W\d_]+/)?"
-    r"(?:amount|amt|ποσο|ποσον|ποσό|сумма|tutar|i[sş]lem\s+tutar[ıi])\b",
+    r"^\s*(?:(?:purchase|sale)\s*:?\s*(?=(?:€|\$|£|EUR|USD|GBP)\s*\d)|"
+    r"(?:(?:purchase|sale|final)\s+)?(?:[^\W\d_]+/)?"
+    r"(?:amount|amt|ποσο|ποσον|ποσό|сумма|tutar|i[sş]lem\s+tutar[ıi])\b)",
     re.IGNORECASE,
 )
 _SLIP_TIP_LABEL = re.compile(

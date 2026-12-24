@@ -109,8 +109,19 @@ class TestPdfParserRouting:
             "Closing Balance: 3450.00\n"
         )
 
-        with patch("alibi.extraction.pdf.get_config") as mock_config:
+        # Not the real LLM: with a local Ollama running it answers for minutes.
+        with (
+            patch("alibi.extraction.pdf.get_config") as mock_config,
+            patch(
+                "alibi.extraction.micro_prompts.run_micro_prompts", return_value=None
+            ),
+            patch(
+                "alibi.extraction.structurer.structure_ocr_text",
+                side_effect=RuntimeError("offline"),
+            ),
+        ):
             mock_config.return_value.skip_llm_threshold = 0.9
+            mock_config.return_value.gemini_extraction_enabled = False
 
             result = _extract_pdf_with_parser(
                 Path("test.pdf"), text, [], "statement", True

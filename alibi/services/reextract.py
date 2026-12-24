@@ -36,6 +36,7 @@ from alibi.db import v2_store
 from alibi.db.connection import DatabaseManager
 from alibi.db.models import Atom, BundleAtomRole
 from alibi.enrichment.coverage import item_coverage_report
+from alibi.extraction.yaml_cache import drop_owner_only_keys
 from alibi.normalizers.currency import normalize_currency
 from alibi.services import confirmed_fields
 
@@ -492,6 +493,7 @@ def reextract_fact(
             dict(x) if isinstance(x, dict) else x
             for x in (structured.get("line_items") or [])
         ]
+        drop_owner_only_keys(new_items)  # the model's own; the owner's come below
         built = _build_item_atoms(document_id, new_items, currency, language, raw_text)
 
         # What a person confirmed or removed on the old lines moves to the same

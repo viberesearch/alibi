@@ -26,7 +26,9 @@ limits are in ``docs/MULTI_COUNTRY_RECEIPTS.md`` (United States).
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import date
+from difflib import SequenceMatcher
 from typing import Any
 
 from alibi.normalizers.jurisdiction import is_north_american_text, is_us_text
@@ -41,7 +43,9 @@ _TOLERANCE = 0.02
 _FLAGS = r"(?:T|F|N|TX|FS|X)"
 # Canadian bills print the taxes a line bears after it: "FP" (federal and
 # provincial, Quebec), "-HST" / "*HST" (Ontario).
-_POST_FLAGS = r"(?:T|F|N|TX|FS|X|A|B|E|FP|[-*]?HST)"
+# Aldi prints two letters: food or not (F / N), then the tax class (A / B ...),
+# whose rate is on its own row ("B-Taxable @7.500% 0.01").
+_POST_FLAGS = r"(?:T|F|N|TX|FS|X|A|B|E|FP|[FN][A-D]|[-*]?HST)"
 # A priced row: name, amount (a leading or trailing minus is a discount), and a
 # tax flag on either side of the amount.
 _ROW = re.compile(
@@ -54,14 +58,18 @@ _TRAILING_FLAG = re.compile(rf"\s+(?P<flag>{_FLAGS})\s*$", re.IGNORECASE)
 # OCR reads "lb" as "1b" or "Ib", and "/lb" as "/16" or "/1b".
 _POUND = r"[l1I]bs?"
 _DETAIL_BODY = (
-    rf"(?P<qty>\d+(?:\.\d+)?)\s*(?P<unit>{_POUND}|oz|kg|g|gal)\b\.?\s*@\s*\$?\s?"
+    rf"(?P<qty>\d+(?:\.\d+)?)\s*(?P<unit>{_POUND}|oz|kg|g|gal)\b\.?\s*"
+    # "2.07 lb x 0.73/lb": an "x" needs the unit after the price
+    r"(?:@|x(?=\s*\$?\s?\d+(?:\.\d+)?\s*/))\s*\$?\s?"
     rf"(?P<up>\d+(?:\.\d+)?)\s*(?:/\s*(?P<per>[l1I][b6]s?|oz|kg|g|ea|each))?"
 )
 # "1.27 lb @ 0.79/lb [1.00]": a weight detail row, alone on its line
 _WEIGHT_DETAIL = re.compile(
-    rf"^{_DETAIL_BODY}(?:\s+\$?(?P<total>{_AMOUNT}))?(?:\s+(?P<flag>{_FLAGS}))?\s*$",
+    rf"^(?:\(N\)\s*)?{_DETAIL_BODY}(?:\s+\$?(?P<total>{_AMOUNT}))?(?:\s+(?P<flag>{_FLAGS}))?\s*$",
     re.IGNORECASE,
 )
+# "(G) 2.08lb - (T) 0.01lb": gross and tare weight, above the net weight row
+_TARE_ROW = re.compile(r"^\([GT]\)\s*\d+(?:\.\d+)?\s*[l1I]b", re.IGNORECASE)
 # ... or at the end of a name ("BANANAS 1.27 lb @ 0.79/lb" before the amount)
 _WEIGHT_IN_NAME = re.compile(rf"^(?P<head>.*?)\s*{_DETAIL_BODY}$", re.IGNORECASE)
 # "2 @ 3.99 [7.98]"
@@ -72,6 +80,8 @@ _COUNT_DETAIL = re.compile(
 )
 _LEADING_COUNT = re.compile(r"^(?P<qty>\d{1,2})(?:\s*x)?\s+(?=[A-Za-z])", re.IGNORECASE)
 # "Wireless Mouse 1 24.99 24.99": name, quantity, unit price, line total
+# "751918 Asiago Bagels": the shop's article number before every name
+_ARTICLE_NO = re.compile(r"^\d{5,7}\s+(?=[A-Za-z])")
 _COLUMN_ROW = re.compile(
     rf"^(?P<name>.*?[A-Za-z].*?)\s+(?P<qty>\d{{1,3}})(?:\s*[x@]\s*|\s+)\$?(?P<up>{_AMOUNT})"
     rf"\s+\$?(?P<total>{_AMOUNT})\s*$"
@@ -84,15 +94,22 @@ _SUBTOTAL = re.compile(
 _TAX = re.compile(
     r"^(?P<label>(?:(?:sales|state|city|county|local|total|est\.?|estimated)\s+)*"
     r"(?:taxes(?:\s*(?:&|and)\s*(?:fees|surcharges))?|tax(?:\s*[12](?![\d.]))?"
-    # Canada: GST/HST/PST/QST, in Quebec TPS/TVQ, often dotted ("H.S.T.")
-    r"|(?:[GHPQ]\.?\s?S\.?\s?T|T\.?\s?[PV]\.?\s?[SQ])\.?))(?:\b|(?<=\.))"
+    # Canada: GST/HST/PST/QST, in Quebec TPS/TVQ, often dotted ("H.S.T.");
+    # OCR reads TVQ as TVO
+    r"|(?:[GHPQ]\.?\s?S\.?\s?T|T\.?\s?[PV]\.?\s?[SQ]|T\.?V\.?O)\.?))(?:\b|(?<=\.))"
     r"(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+# "B-Taxable @7.500% 0.01": the tax of one class of items
+_CLASS_TAX = re.compile(
+    rf"^(?P<cls>[A-D])\s?-\s?Taxable\b\D{{0,3}}(?P<rate>\d+(?:\.\d+)?)\s*%"
+    rf"(?:\s*\$?(?P<amount>{_AMOUNT}))?\s*$",
     re.IGNORECASE,
 )
 # A Canadian label before a word is a product or a registration ("TPS REPORT
 # BINDER 3.99", "TPS: 746461334RT0001"), not a tax row.
 _CA_TAX_LABEL = re.compile(
-    r"^(?:[GHPQ]\.?\s?S\.?\s?T|T\.?\s?[PV]\.?\s?[SQ])\.?$", re.IGNORECASE
+    r"^(?:[GHPQ]\.?\s?S\.?\s?T|T\.?\s?[PV]\.?\s?[SQ]|T\.?V\.?O)\.?$", re.IGNORECASE
 )
 _NOT_A_TAX_ROW = re.compile(
     r"^(?:tax\s+(?:id|exempt|free|number|no\b)|taxable|non-?taxable)", re.IGNORECASE
@@ -117,7 +134,7 @@ _TIP_WORD = re.compile(
     re.IGNORECASE,
 )
 _SERVICE_WORD = re.compile(
-    r"^(?:service\s+charge|svc\s*chg|serv\.?\s+chg|service\s+fee|"
+    r"^(?:service\s+charge|service(?=\s*\(?\s*\d{1,2}(?:\.\d+)?\s*%)|svc\s*chg|serv\.?\s+chg|service\s+fee|"
     r"(?:large\s+)?party\s+(?:charge|gratuity)|auto\s*grat\w*)\b",
     re.IGNORECASE,
 )
@@ -168,6 +185,11 @@ _NOT_AN_ITEM_NAME = re.compile(
     r"hwy|highway|way|pkwy|ct|court|plaza)\b\.?(?:\s|,|$)",
     re.IGNORECASE,
 )
+# A closed check prints how it was paid: "Amount Tip Payment" over
+# "VISA 1234 40.00 8.00 48.00" and a total row of the same three columns.
+_TIP_COLUMNS = re.compile(r"^amount\s+tip\s+(?:payment|total|paid)$", re.IGNORECASE)
+_SETTLED_ROW = re.compile(rf"(?<!\S)({_AMOUNT})\s+({_AMOUNT})\s+({_AMOUNT})$")
+_GRADE_ROW = re.compile(r"^grade\s*:?\s+(?P<grade>[A-Za-z].*)$", re.IGNORECASE)
 _FUEL_GRADE = re.compile(
     r"^(?:regular|unleaded|premium|plus|mid-?grade|super|supreme|diesel|e85)\b",
     re.IGNORECASE,
@@ -279,7 +301,7 @@ def _is_summary(line: str) -> bool:
         return True
     if _SUBTOTAL.match(line) or _TOTAL.match(line):
         return True
-    if _tax_row(line):
+    if _tax_row(line) or _CLASS_TAX.match(line):
         return True
     return bool(_TIP_WORD.match(line) or _SERVICE_WORD.match(line))
 
@@ -361,6 +383,8 @@ def _scan_items(lines: list[str], *, restaurant: bool) -> list[dict[str, Any]]:
             or _INFO_ROW.match(line)
         ):
             pending = None
+            continue
+        if _TARE_ROW.match(line):
             continue
         detail = _detail(line)
         if detail:
@@ -492,6 +516,11 @@ def extract_us_items(
                 items.append(fee)
     if not restaurant and _counted_rows(items):
         return extract_us_items(lines, restaurant=True)
+    named = [i for i in items if i.get("category") != "adjustment"]
+    coded = [i for i in named if _ARTICLE_NO.match(str(i["name"]))]
+    if coded and len(coded) >= 0.8 * len(named):
+        for item in coded:
+            item["name"] = _ARTICLE_NO.sub("", str(item["name"]))
     return items
 
 
@@ -506,7 +535,11 @@ def _summary(lines: list[str]) -> dict[str, Any]:
         "seen_taxes": set(),
         "unique_taxes": [],
         "total_tax": None,
+        "class_rates": {},
+        "settled": None,
     }
+    class_taxes: list[tuple[float, float | None]] = []
+    tip_columns = False
     for raw in lines:
         line = _clean(raw)
         if (
@@ -514,6 +547,24 @@ def _summary(lines: list[str]) -> dict[str, Any]:
             or _NOT_THE_TOTAL.match(line)
             and not line.lower().startswith("total tax")
         ):
+            continue
+        if _TIP_COLUMNS.match(line):
+            tip_columns = True
+            continue
+        settled = _SETTLED_ROW.search(line) if tip_columns else None
+        if settled:
+            paid = tuple(float(v) for v in settled.groups())
+            if abs(paid[0] + paid[1] - paid[2]) <= _TOLERANCE:
+                # the last row is the total of all cards
+                out["settled"] = paid
+                continue
+        by_class = _CLASS_TAX.match(line)
+        if by_class:
+            class_rate = float(by_class.group("rate"))
+            out["class_rates"][by_class.group("cls").upper()] = class_rate
+            class_amount = _num(by_class.group("amount"))
+            if class_amount:
+                class_taxes.append((class_amount, class_rate))
             continue
         tax = _tax_row(line)
         if tax:
@@ -561,7 +612,77 @@ def _summary(lines: list[str]) -> dict[str, Any]:
                         "service": bool(not is_tip or _INCLUDED.search(line)),
                     }
                 )
+    if class_taxes and not out["taxes"]:
+        # Classes tax different items: their amounts add up, their rates do not.
+        if len(class_taxes) > 1:
+            class_taxes = [(amount, None) for amount, _ in class_taxes]
+        out["taxes"] = out["unique_taxes"] = class_taxes
     return out
+
+
+# Cash is the money handed over: twice a bill printed twice proves nothing.
+_CASH_ROW = re.compile(r"^\W*cash\b", re.IGNORECASE)
+
+
+def _several_checks(lines: list[str], *, restaurant: bool) -> dict[str, Any] | None:
+    """One bill holding two or more checks, each with its own subtotal: the items,
+    subtotal, tax, tips and total of all of them, or None.
+
+    Only when the document proves it: the rows above every subtotal add up to
+    it, and the checks together (subtotals, taxes, service and tip rows) make a
+    printed total or payment. Two unrelated checks in one photo, or one bill
+    printed twice, print no such sum and are left to the usual reading.
+    """
+    marks = [
+        i
+        for i, raw in enumerate(lines)
+        if _SUBTOTAL.match(_clean(raw)) and _amount_in(_clean(raw)) is not None
+    ]
+    if len(marks) < 2:
+        return None
+    items: list[dict[str, Any]] = []
+    tips: list[dict[str, Any]] = []
+    subtotal = tax = 0.0
+    rates: set[float | None] = set()
+    checks = 0
+    for k, mark in enumerate(marks):
+        printed = _amount_in(_clean(lines[mark])) or 0.0
+        rows = _scan_items(
+            lines[marks[k - 1] + 1 if k else 0 : mark], restaurant=restaurant
+        )
+        if checks > 1 and not rows and abs(printed - subtotal) <= _TOLERANCE:
+            break  # the summary of all checks
+        if not rows or abs(_items_sum(rows) - printed) > _TOLERANCE:
+            return None
+        end = marks[k + 1] if k + 1 < len(marks) else len(lines)
+        own = _summary(lines[mark:end])
+        own_tax, own_rate = _tax_fields(own)
+        items += rows
+        tips += own["tips"]
+        subtotal = round(subtotal + printed, 2)
+        tax = round(tax + (own_tax or 0), 2)
+        rates.add(own_rate)
+        checks += 1
+    if checks < 2:
+        return None
+    paid = {
+        _amount_in(line)
+        for line in map(_clean, lines)
+        if (_TOTAL.match(line) and not _NOT_THE_TOTAL.match(line))
+        or (_TENDER.match(line) and not _CASH_ROW.match(line))
+    }
+    for extras in (tips, []) if tips else ([],):
+        total = round(subtotal + tax + sum(t["amount"] for t in extras), 2)
+        if any(p is not None and abs(p - total) <= _TOLERANCE for p in paid):
+            return {
+                "items": items,
+                "tips": extras,
+                "subtotal": subtotal,
+                "tax": tax or None,
+                "rate": rates.pop() if len(rates) == 1 else None,
+                "total": total,
+            }
+    return None
 
 
 def _pre_tax_total(out: dict[str, Any], amount: float) -> bool:
@@ -700,6 +821,12 @@ def _gas(lines: list[str]) -> dict[str, Any] | None:
         if _FUEL_GRADE.match(line) and not _row(line):
             grade = line.title()
             break
+        printed = _GRADE_ROW.match(line)
+        if printed:
+            grade = printed.group("grade").strip().title()
+            if not _FUEL_GRADE.match(grade):
+                grade = f"Fuel {grade}"  # "GRADE SPEC-EXTRA": say what it is
+            break
     item = _blank_item(grade or "Fuel")
     item["quantity"] = 1
     item["unit_raw"] = "gal"
@@ -711,6 +838,8 @@ def _gas(lines: list[str]) -> dict[str, Any] | None:
 
 # --- OCR repairs -----------------------------------------------------------
 
+# "$17.2O" with stray glyphs after it: the last digit is a zero
+_LETTER_ZERO = re.compile(r"(\d+\.\d)[OoОо][^\x00-\x7f]*$")
 _SHORT_AMOUNT = re.compile(r"^(?P<head>.*[A-Za-z].*\s-?\$?\d+\.\d)$")
 
 
@@ -721,6 +850,7 @@ def _repair_lines(lines: list[str]) -> list[str]:
     drops a trailing zero ("98.0", "-3.5"): padded back to two decimals, but only
     on a receipt whose other amounts print two (so a weight is never padded).
     """
+    lines = [_LETTER_ZERO.sub(r"\g<1>0", line.rstrip()) for line in lines]
     folded = fold_mixed_script_tokens("\n".join(lines)).split("\n")
     whole = sum(
         1 for line in folded if re.search(rf"\s-?\$?{_AMOUNT}-?(?:\s\w{{1,2}})?$", line)
@@ -758,6 +888,11 @@ def apply_us_receipt(raw_text: str, lines: list[str], data: dict[str, Any]) -> b
             summary["total"] = special["total"]
         if special.get("date") and us:
             data["date"] = special["date"].isoformat()
+    elif checks := _several_checks(lines, restaurant=restaurant):
+        items, tax, rate = checks["items"], checks["tax"], checks["rate"]
+        summary.update(
+            subtotal=checks["subtotal"], total=checks["total"], tips=checks["tips"]
+        )
     else:
         items = extract_us_items(lines, restaurant=restaurant)
     total = summary.get("total")
@@ -770,6 +905,8 @@ def apply_us_receipt(raw_text: str, lines: list[str], data: dict[str, Any]) -> b
     base = _items_sum(items)
     extras: list[dict[str, Any]] = []
     candidates = summary["tips"]
+    if total is not None:
+        tax = _repair_tax(lines, summary, base, tax, float(total))
     if candidates:
         trial = [
             (
@@ -788,6 +925,12 @@ def apply_us_receipt(raw_text: str, lines: list[str], data: dict[str, Any]) -> b
                 extras = trial
         else:
             extras = [t for t, c in zip(trial, candidates) if c["service"]]
+    settled = summary["settled"]
+    if settled and total is not None and abs(settled[0] - total) <= _TOLERANCE:
+        # The closed check prints the tip that was paid on top of its total.
+        total = settled[2]
+        if settled[1] > 0:
+            extras.append(_tip_item(settled[1]))
     generic = [
         i
         for i in data.get("line_items") or []
@@ -806,7 +949,7 @@ def apply_us_receipt(raw_text: str, lines: list[str], data: dict[str, Any]) -> b
         _repair_detail_totals(items, targets)
         us_gap = gap(items)
     if items and (us_gap <= _TOLERANCE or us_gap <= generic_gap or special):
-        _settle_flags(items, rate)
+        _settle_flags(items, rate, summary["class_rates"])
         data["line_items"] = items + extras
     else:
         for item in generic:
@@ -823,6 +966,8 @@ def apply_us_receipt(raw_text: str, lines: list[str], data: dict[str, Any]) -> b
     if total is not None:
         data["total"] = total
     _clean_header(data)
+    if us:
+        _replace_garbled_logo(lines, data)
     return True
 
 
@@ -853,14 +998,82 @@ def _repair_detail_totals(items: list[dict[str, Any]], targets: list[float]) -> 
         item["total_price"] = expected
 
 
-def _settle_flags(items: list[dict[str, Any]], rate: float | None) -> None:
-    """Turn ``T`` / ``F`` / ``N`` flags into a tax type and rate, then drop them."""
+_SUBTOTAL_WORD = re.compile(r"\bsub\s*-?\s*total\b", re.IGNORECASE)
+
+
+def _number(text: str) -> float:
+    return float(re.sub(r"[^\d.]", "", text))
+
+
+def _repair_tax(
+    lines: list[str],
+    summary: dict[str, Any],
+    items_sum: float,
+    tax: float | None,
+    total: float,
+) -> float | None:
+    """The tax with one misread digit corrected ("Tax 5.44" printed as 6.44).
+
+    Only when every other row is confirmed: the items add up to the printed
+    subtotal, the total is printed at least twice, and the total less the
+    subtotal and the service charge differs from the tax in a single digit.
+    """
+    subtotal = summary.get("subtotal")
+    if tax is None or subtotal is None or len(summary["taxes"]) != 1:
+        return tax
+    if abs(items_sum - float(subtotal)) > _TOLERANCE:
+        return tax
+    printed = re.findall(rf"(?<![\d.])({_AMOUNT})(?!\d)", "\n".join(lines))
+    if printed.count(f"{total:.2f}") < 2:
+        return tax
+    service = sum(c["amount"] for c in summary["tips"] if c["service"])
+    expected: float = round(total - float(subtotal) - service, 2)
+    read, wanted = f"{tax:.2f}", f"{expected:.2f}"
+    if len(read) != len(wanted) or sum(a != b for a, b in zip(read, wanted)) != 1:
+        return tax
+    # A printed tip, donation, fee or coupon of that size explains the gap.
+    if f"{abs(expected - tax):.2f}" in {f"{_number(a):.2f}" for a in printed}:
+        return tax
+    rate = _tax_fields(summary)[1]
+    if rate and abs(expected - float(subtotal) * rate / 100) > 0.02:
+        return tax
+    # So does any other amount between the subtotal and the total.
+    known = {read, f"{total:.2f}", f"{float(subtotal):.2f}"}
+    known |= {f"{c['amount']:.2f}" for c in summary["tips"] if c["service"]}
+    at = next((i for i, ln in enumerate(lines) if _SUBTOTAL_WORD.search(ln)), None)
+    if at is None:
+        return tax
+    for line in lines[at:]:
+        amounts = re.findall(rf"(?<![\d.])({_AMOUNT})(?!\d|\s*%)", line)
+        if any(f"{_number(a):.2f}" not in known for a in amounts):
+            return tax
+        if any(f"{_number(a):.2f}" == f"{total:.2f}" for a in amounts):
+            return expected
+    return tax
+
+
+def _settle_flags(
+    items: list[dict[str, Any]],
+    rate: float | None,
+    class_rates: dict[str, float] | None = None,
+) -> None:
+    """Turn ``T`` / ``F`` / ``N`` flags into a tax type and rate, then drop them.
+
+    ``FA`` / ``NB`` carry the tax class in the second letter; its printed rate
+    (``class_rates``) decides.
+    """
     flags = {i.get("_flag") for i in items}
     taxed = "T" in flags or "TX" in flags or "X" in flags
     for item in items:
         flag = item.pop("_flag", None)
         item.pop("_detailed", None)
-        if flag in ("T", "TX", "X"):
+        class_rate = (
+            (class_rates or {}).get(flag[1]) if flag and len(flag) == 2 else None
+        )
+        if class_rate is not None:
+            item["tax_type"] = "sales_tax" if class_rate else "exempt"
+            item["tax_rate"] = class_rate
+        elif flag in ("T", "TX", "X"):
             item["tax_type"] = "sales_tax"
             if rate is not None:
                 item["tax_rate"] = rate
@@ -882,6 +1095,44 @@ def _clean_header(data: dict[str, Any]) -> None:
         data.pop(address_key, None)
 
 
+def _replace_garbled_logo(lines: list[str], data: dict[str, Any]) -> None:
+    """Take the printed name for a logo the OCR misread ("Hấbo"
+    above "Harbor Raw Bar").
+
+    Only when the line below the vendor has two or more words and stands directly
+    above the street address, and the vendor is a near-copy of that line's first
+    word. One stray letter no Western language prints lowers the bar; a name with
+    several ("Ph\u1edf H\u00f2a") is Vietnamese. A name the line starts with ("Best Buy"
+    above "Best Buy Union Square") stays.
+    """
+    vendor = str(data.get("vendor") or "").strip()
+    printed = [line.strip() for line in lines if line.strip()]
+    if not vendor or vendor not in printed[:3]:
+        return
+    at = printed.index(vendor)
+    if len(printed) < at + 3 or not re.match(r"^\d+\s+\w", printed[at + 2]):
+        return
+    name = printed[at + 1]
+    words = re.findall(r"[A-Za-z]{3,}", name)
+    if len(words) < 2 or re.search(r"\d", name):
+        return
+    if _letters(name).startswith(_letters(vendor)):
+        return
+    foreign = [ch for ch in vendor if ch.isalpha() and ord(ch) > 0x7F]
+    stray = len(foreign) == 1 and ord(foreign[0]) > 0x17F
+    ratio = SequenceMatcher(None, _letters(vendor), _letters(words[0])).ratio()
+    if ratio >= (0.4 if stray else 0.6):
+        data["vendor"] = name
+
+
+def _letters(text: str) -> str:
+    """Lower-case letters and digits, without accents and punctuation."""
+    plain = unicodedata.normalize("NFKD", text.lower())
+    return "".join(ch for ch in plain if ch.isalnum())
+
+
 def us_tax_rate(raw_text: str) -> float | None:
     """The sales-tax rate printed on a US receipt (None: no rate, or several)."""
-    return _tax_fields(_summary(raw_text.split("\n")))[1]
+    lines = raw_text.split("\n")
+    checks = _several_checks(lines, restaurant=False)
+    return checks["rate"] if checks else _tax_fields(_summary(lines))[1]

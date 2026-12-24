@@ -739,6 +739,17 @@ class TestContentBasedFallback:
         loop = "\n".join(head + block + ["Thanks"] + block * 30 + ["Tot"])
         assert _trim_repetition_loop(loop) == "\n".join(head + block + ["Thanks"])
 
+    def test_trim_repetition_loop_cuts_uneven_filler(self) -> None:
+        from alibi.extraction.ocr import _trim_repetition_loop
+
+        head = [f"Item {i} {i}.00" for i in range(1, 9)] + ["Total 36.00"]
+        filler: list[str] = []
+        for i in range(30):
+            filler += ["---"] * (1 + i % 4) + ["The image contains text:"]
+        text = "\n".join(head + filler)
+        assert _trim_repetition_loop(text).split("\n")[:9] == head
+        assert len(_trim_repetition_loop(text).split("\n")) <= 12
+
     def test_trim_repetition_loop_leaves_legible_reading(self) -> None:
         from alibi.extraction.ocr import _trim_repetition_loop
 
@@ -1123,3 +1134,21 @@ class TestFallbackArbitration:
         from alibi.extraction.ocr import _fallback_is_better
 
         assert _fallback_is_better(self._CROP, "") is True
+
+
+@pytest.mark.parametrize("fence", ["```", "---"])
+def test_a_looping_upright_slip_is_not_rotated(sample_image: Path, fence: str) -> None:
+    """The loop's fences are symbol noise; the slip itself reads cleanly."""
+    from alibi.extraction.ocr import _ocr_with_retry_inner
+
+    slip = "CORNER SHOP LIMITED\nPurchase Approved\nTotal EUR 12.00\nThank you"
+    looped = slip + f"\n{fence}\nTHANK YOU" * 300
+    with (
+        patch("alibi.extraction.ocr._ocr_single", return_value=looped),
+        patch("alibi.extraction.ocr._try_rotations") as sweep,
+    ):
+        text, _ = _ocr_with_retry_inner(
+            sample_image, "glm-ocr", "http://test:11434", 60.0, None
+        )
+    sweep.assert_not_called()
+    assert text == looped

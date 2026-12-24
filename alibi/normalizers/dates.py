@@ -6,7 +6,7 @@ Pure functions for handling dates in various formats.
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 
@@ -281,6 +281,142 @@ def us_date_from_text(parsed: date, ocr_text: str) -> date:
                 return date(year, first, second)
         except ValueError:
             continue
+    return parsed
+
+
+# Dates whose order nobody can doubt: "2026-04-22", "2026/04/22", "Apr 22, 2026",
+# "Apr-22-2026", "22 April 2026", "28 Avril 2026".
+_YEAR_FIRST = re.compile(r"(?<!\d)(20\d{2})([-/.])(\d{1,2})\2(\d{1,2})(?!\d)")
+_MONTH_WORDS = {
+    "jan": 1, "feb": 2, "fev": 2, "fév": 2, "mar": 3, "apr": 4, "avr": 4, "may": 5,
+    "mai": 5, "jun": 6, "jui": 6, "jul": 7, "aug": 8, "aou": 8, "aoû": 8, "sep": 9,
+    "oct": 10, "nov": 11, "dec": 12, "déc": 12,
+}  # fmt: skip
+_MONTH_FIRST_WORD = re.compile(
+    r"(?<![^\W\d_])([^\W\d_]{3,9})\.?[\s-]+(\d{1,2}),?[\s-]+(20\d{2})(?!\d)"
+)
+_DAY_FIRST_WORD = re.compile(
+    r"(?<!\d)(\d{1,2})[\s-]+([^\W\d_]{3,9})\.?,?[\s-]+(20\d{2})(?!\d)"
+)
+_SHORT_DATE = re.compile(
+    r"(?<![\d/.-])(\d{1,2})([/-])(\d{1,2})\2(\d{2}|\d{4})(?![\d/-]|\.\d)"
+)
+
+
+# "Returns accepted until Jun 5, 2026", "Valid until 2026-06-05": not the purchase
+_DEADLINE = re.compile(
+    r"\b(?:returns?|refunds?|exchanges?|until|before|expir\w*|valid|retours?|remise"
+    r"|échanges?|jusqu\W?au|avant|valide)\b",
+    re.IGNORECASE,
+)
+
+
+def _without_deadlines(text: str) -> str:
+    """``text`` without the lines naming a deadline; when such a line has no digit,
+    its date stands on the next line, which goes too."""
+    kept: list[str] = []
+    date_follows = False
+    for line in text.splitlines():
+        if _DEADLINE.search(line):
+            date_follows = not any(c.isdigit() for c in line)
+        elif date_follows and line.strip():
+            date_follows = False
+        else:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _unambiguous_dates(text: str) -> set[date]:
+    """Every date the text prints year-first or with the month as a word, except
+    the end of a return period or an offer."""
+    text = _without_deadlines(text)
+    found: list[tuple[int, int | None, int]] = [
+        (int(m.group(1)), int(m.group(3)), int(m.group(4)))
+        for m in _YEAR_FIRST.finditer(text)
+    ]
+    for m in _MONTH_FIRST_WORD.finditer(text):
+        month = _month_number(m.group(1))
+        found.append((int(m.group(3)), month, int(m.group(2))))
+    for m in _DAY_FIRST_WORD.finditer(text):
+        month = _month_number(m.group(2))
+        found.append((int(m.group(3)), month, int(m.group(1))))
+    dates: set[date] = set()
+    for year, number, day in found:
+        try:
+            dates.add(date(year, number or 0, day))
+        except ValueError:
+            continue
+    return dates
+
+
+def _month_number(word: str) -> int | None:
+    word = word.lower()
+    if word.startswith("juil"):
+        return 7
+    return _MONTH_WORDS.get(word[:3])
+
+
+def canadian_date(
+    first: str, second: str, third: str, text: str, *, today: date | None = None
+) -> date | None:
+    """The date a Canadian document means by ``first/second/third``.
+
+    Canada prints all three orders: card terminals year-first (``26/04/22``),
+    most tills month-first (``04/22/2026``), some day-first (``22/04/2026``).
+
+    1. The reading the document also prints in words or as ``2026-04-22`` wins.
+    2. ``third`` is a four-digit year, or ``first`` can be a month: month-first,
+       unless that is no date or lies in the future.
+    3. ``first`` is above 12: year-first or day-first, whichever is the later
+       date that is not in the future (``26/04/22`` is 22 April 2026, never
+       26 April 2022). ``25/11/26`` of 2025 is therefore read a year late once
+       25 November 2026 has passed: nothing on such a slip tells the two apart,
+       and a receipt is far more often recent than a year old.
+    """
+    today = today or date.today()
+    a, b, c = int(first), int(second), int(third)
+    year = c if len(third) == 4 else 2000 + c
+    readings: list[tuple[int, int, int]] = [(year, a, b), (year, b, a)]
+    if len(third) == 2 and len(first) == 2:
+        readings.append((2000 + a, b, c))
+    dates: list[date] = []
+    for parts in readings:
+        try:
+            dates.append(date(*parts))
+        except ValueError:
+            continue
+    if not dates:
+        return None
+    printed = _unambiguous_dates(text)
+    for d in dates:
+        if d in printed:
+            return d
+    limit = today + timedelta(days=2)  # clock skew
+    past = [d for d in dates if d <= limit]
+    if not past:
+        return dates[0]
+    if a > 12:
+        return max(past)
+    return past[0]
+
+
+def canadian_date_from_text(parsed: date, ocr_text: str) -> date:
+    """``parsed`` corrected to the reading a Canadian document means.
+
+    A model reads the slip's ``26/04/22`` as 26 April 2022. When ``parsed`` is
+    one of the readings of a printed numeric date, ``canadian_date`` decides
+    which one is meant; a date printed in words or year-first stays.
+    """
+    if parsed in _unambiguous_dates(ocr_text):
+        return parsed
+    for m in _SHORT_DATE.finditer(ocr_text):
+        first, second, third = m.group(1), m.group(3), m.group(4)
+        year = int(third) if len(third) == 4 else 2000 + int(third)
+        readings = {(year, int(first), int(second)), (year, int(second), int(first))}
+        if len(third) == 2:
+            readings.add((2000 + int(first), int(second), int(third)))
+        if (parsed.year, parsed.month, parsed.day) in readings:
+            return canadian_date(first, second, third, ocr_text) or parsed
     return parsed
 
 

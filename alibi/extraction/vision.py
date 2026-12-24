@@ -266,10 +266,10 @@ def extract_json_from_response(response_text: str) -> dict[str, Any]:
 # ------------------------------------------------------------------
 
 
-def _finalizes_time(
+def _finalizes_reading(
     func: Callable[..., dict[str, Any]],
 ) -> Callable[..., dict[str, Any]]:
-    """Run :func:`finalize_time` on every result of an extraction entry point.
+    """Run :func:`finalize_reading` on every result of an extraction entry point.
 
     One hook for all branches (parser-only, micro-prompt, correction, full LLM,
     cloud, fallbacks) so a new branch cannot skip the printed AM/PM marker or
@@ -278,16 +278,16 @@ def _finalizes_time(
 
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        from alibi.extraction.text_parser import finalize_time
+        from alibi.extraction.text_parser import finalize_reading
 
         result = func(*args, **kwargs)
-        finalize_time(result, result.get("raw_text"))
+        finalize_reading(result, result.get("raw_text"))
         return result
 
     return wrapper
 
 
-@_finalizes_time
+@_finalizes_reading
 def extract_from_image(
     image_path: Path,
     doc_type: str | None = "receipt",
@@ -615,7 +615,7 @@ def extract_from_image(
         )
 
 
-@_finalizes_time
+@_finalizes_reading
 def extract_from_images(
     image_paths: list[Path],
     doc_type: str | None = "receipt",
@@ -1124,10 +1124,10 @@ def _fallback_vision(
     ``ocr_text`` is the stage-1 reading, when there is one; it lets the
     printed AM/PM marker and the time validity rule apply to the result.
     """
-    from alibi.extraction.text_parser import finalize_time
+    from alibi.extraction.text_parser import finalize_reading
 
     result = _fallback_vision_result(image_path, doc_type, ollama_url, model, timeout)
-    finalize_time(result, ocr_text or result.get("raw_text"))
+    finalize_reading(result, ocr_text or result.get("raw_text"))
     return result
 
 

@@ -628,10 +628,15 @@ _CARD_METHOD = re.compile(
 _NOT_A_CARD = re.compile(r"gift|voucher|coupon|store\s*credit|loyalty", re.IGNORECASE)
 
 
+def is_card_method(method: str) -> bool:
+    """A payment method a card slip can pay (not cash, a gift card or a voucher)."""
+    return bool(_CARD_METHOD.search(method)) and not _NOT_A_CARD.search(method)
+
+
 def split_payments(raw: dict[str, Any]) -> list[dict[str, Any]] | None:
-    """The cash and card parts of a bill paid both ways (the YAML ``payments``
-    list), or None. The parts must add up to the total and hold a cash part
-    and a non-cash part."""
+    """The parts of a bill paid partly in cash and partly by card (the YAML
+    ``payments`` list), or None. The parts must add up to the total: one cash
+    part, one or more card parts, and any gift cards or vouchers."""
     parts = raw.get("payments")
     total = _normalize_amount(raw.get("total"))
     if not isinstance(parts, list) or len(parts) < 2 or total is None:
@@ -648,14 +653,10 @@ def split_payments(raw: dict[str, Any]) -> list[dict[str, Any]] | None:
     if abs(sum(p["amount"] for p in clean) - total) > Decimal("0.02"):
         return None
     cash = [p for p in clean if _CASH_METHOD.search(p["method"])]
-    cards = [
-        p
-        for p in clean
-        if _CARD_METHOD.search(p["method"]) and not _NOT_A_CARD.search(p["method"])
-    ]
-    # One cash part and one card part (a gift card or a voucher is no card
-    # charge a slip could pay).
-    if len(cash) != 1 or len(cards) != 1 or len(clean) != 2:
+    gifts = [p for p in clean if p not in cash and _NOT_A_CARD.search(p["method"])]
+    cards = [p for p in clean if p not in cash and is_card_method(p["method"])]
+    # A gift card or a voucher is no card charge a slip could pay.
+    if len(cash) != 1 or not cards or len(clean) != 1 + len(cards) + len(gifts):
         return None
     for p in clean:
         p["method"] = "cash" if p is cash[0] else p["method"]
@@ -665,12 +666,14 @@ def split_payments(raw: dict[str, Any]) -> list[dict[str, Any]] | None:
 def _parse_payment_atoms(
     document_id: str, raw: dict[str, Any], currency: str
 ) -> list[Atom]:
-    """One payment atom, or one per part of a cash-plus-card bill."""
+    """One payment atom, or one per part of a cash-plus-card bill. The printed
+    card digits and codes go to the card part when there is only one."""
     parts = split_payments(raw)
     if not parts:
         single = _parse_payment_atom(document_id, raw, currency)
         return [single] if single else []
     atoms: list[Atom] = []
+    one_card = sum(is_card_method(p["method"]) for p in parts) == 1
     for part in parts:
         data: dict[str, Any] = {
             "method": part["method"],
@@ -678,7 +681,7 @@ def _parse_payment_atoms(
             "currency": currency,
             "split": True,
         }
-        if part["method"] != "cash":
+        if one_card and is_card_method(part["method"]):
             for key, field_name in (
                 ("card_last4", "card_last4"),
                 ("auth_code", "authorization_code"),

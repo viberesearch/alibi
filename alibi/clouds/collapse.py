@@ -18,6 +18,7 @@ from itertools import combinations
 from typing import Any, Mapping
 from uuid import uuid4
 
+from alibi.atoms.parser import is_card_method
 from alibi.db.models import (
     AtomType,
     BundleType,
@@ -31,6 +32,7 @@ from alibi.db.models import (
     UnitType,
 )
 from alibi.clouds.dedup import select_item_atoms
+from alibi.enrichment.taxonomy import leaf_of
 from alibi.extraction.historical import make_vendor_key
 from alibi.identities.matching import _strip_country_prefix
 from alibi.normalizers.currency import normalize_currency
@@ -113,7 +115,7 @@ _NON_PRODUCT_WHOLE_NAME = [
 _NON_PRODUCT_WHEN_UNPRICED = [
     re.compile(r"^Qty:?\s*[\d.,]+\s*@\s*[\d.,]+(\s*each)?$", re.IGNORECASE),
     re.compile(
-        r"^(HST|TVQ|TPS|TVH|GST|QST|PST)\b[\s:#(]*[\d.,]*\s*\)?\s*%?\s*[\d.,]*$",
+        r"^(HST|TVQ|TVO|TPS|TVH|GST|QST|PST)\b[\s:#(]*[\d.,]*\s*\)?\s*%?\s*[\d.,]*$",
         re.IGNORECASE,
     ),
 ]
@@ -234,7 +236,12 @@ def _collapse_single(cloud: Cloud, bundle: dict[str, Any]) -> CollapseResult:
     country = _extract_country(atoms)
     event_date = _extract_date(atoms)
     event_time = _extract_time(atoms)
-    payments = _extract_payments(atoms)
+    # Two equal card parts of one split bill are two charges.
+    payments = (
+        _payment_entries(atoms)
+        if _split_card_parts(bundle)
+        else _extract_payments(atoms)
+    )
     # Tag atoms with their (single) bundle so identical item lines on the same
     # receipt — e.g. four "Activia 1.80" lines — are kept as distinct purchases
     # and not collapsed by the cross-bundle de-duplicator.
@@ -408,13 +415,7 @@ def _bundles_share_registry_identity(
 
 def _tip_closes_gap(totals: list[Decimal], atoms: list[dict[str, Any]]) -> bool:
     """True when the smaller total plus the tip item equals the larger one."""
-    tips = [
-        Decimal(str(a.get("data", {}).get("total_price")))
-        for a in atoms
-        if a.get("atom_type") in (AtomType.ITEM.value, AtomType.ITEM)
-        and a.get("data", {}).get("tip")
-        and a.get("data", {}).get("total_price") is not None
-    ]
+    tips = _tip_items(atoms)
     if not tips or len(set(totals)) != 2:
         return False
     low, high = min(totals), max(totals)
@@ -475,8 +476,8 @@ def _duplicate_copies_agree(bundles: list[dict[str, Any]]) -> bool:
     return any(n >= 2 for n in seen.values())
 
 
-def _split_card_part(bundle: dict[str, Any]) -> Decimal | None:
-    """The card part of a receipt paid partly in cash and partly by card: its
+def _split_card_parts(bundle: dict[str, Any]) -> list[Decimal]:
+    """The card parts of a receipt paid partly in cash and partly by card: its
     payment atoms are marked ``split`` and add up to its total."""
     parts: list[tuple[str, Decimal]] = []
     for atom in bundle.get("atoms", []):
@@ -489,38 +490,112 @@ def _split_card_part(bundle: dict[str, Any]) -> Decimal | None:
         try:
             parts.append((str(data.get("method") or ""), Decimal(str(data["amount"]))))
         except InvalidOperation, ValueError, KeyError:
-            return None
+            return []
     total = _extract_total(bundle.get("atoms", []))
-    cards = [a for m, a in parts if "cash" not in m.lower()]
-    if total is None or len(cards) != 1 or len(parts) < 2:
-        return None
+    if total is None or len(parts) < 2:
+        return []
     if abs(sum(a for _, a in parts) - total) > _SUM_TOLERANCE:
-        return None
-    return cards[0]
+        return []
+    return [a for m, a in parts if is_card_method(m)]
 
 
-def _split_tender_paid(bundles: list[dict[str, Any]]) -> bool:
-    """A bill paid partly in cash, and card slips that each pay its card part
-    (and photos of the bill): the totals disagree only because of the cash."""
+def _tip_items(atoms: list[dict[str, Any]]) -> list[Decimal]:
+    """The amounts of the tip items (``v2_store.add_tip_atom``) among atoms."""
+    return [
+        Decimal(str(a.get("data", {}).get("total_price")))
+        for a in atoms
+        if a.get("atom_type") in (AtomType.ITEM.value, AtomType.ITEM)
+        and a.get("data", {}).get("tip")
+        and a.get("data", {}).get("total_price") is not None
+    ]
+
+
+@dataclass
+class _SplitTender:
+    """A bill paid partly in cash, settled by the card slips of its cloud."""
+
+    total: Decimal  # the bill's total plus the tip a slip added
+    payments: list[dict[str, Any]]
+
+
+def _split_tender(bundles: list[dict[str, Any]]) -> _SplitTender | None:
+    """A bill paid partly in cash, and card slips that each pay a card part of
+    it, with or without a tip: the totals disagree only because of the cash.
+
+    Photos of one bill can disagree on its payments (one reading loses a row):
+    the first photo whose card parts the slips pay decides.
+    """
     receipts = [b for b in bundles if b.get("bundle_type") in _MERCHANT_BUNDLE_TYPES]
     slips = [
         b for b in bundles if b.get("bundle_type") == BundleType.PAYMENT_RECORD.value
     ]
     if not receipts or not slips:
-        return False
-    card = _split_card_part(receipts[0])
+        return None
     bill_total = _extract_total(receipts[0].get("atoms", []))
-    if card is None or bill_total is None:
-        return False
+    if bill_total is None:
+        return None
     for r in receipts[1:]:
         t = _extract_total(r.get("atoms", []))
         if t is None or abs(t - bill_total) > _SUM_TOLERANCE:
-            return False
-    for s in slips:
-        t = _extract_total(s.get("atoms", []))
-        if t is None or abs(t - card) > _SUM_TOLERANCE:
-            return False
-    return True
+            return None
+    tips = [t for s in slips for t in _tip_items(s.get("atoms", []))]
+    slip_totals = [_extract_total(s.get("atoms", [])) for s in slips]
+    for receipt in receipts:
+        parts = _split_card_parts(receipt)
+        paid = [_part_paid(t, parts, tips) for t in slip_totals]
+        if not parts or any(p is None for p in paid):
+            continue
+        tipped = [p is not None and p[1] for p in paid]
+        return _SplitTender(
+            total=bill_total
+            + (sum(tips, Decimal("0")) if any(tipped) else Decimal("0")),
+            payments=_split_bill_payments(
+                receipt, [(s, *p) for s, p in zip(slips, paid) if p is not None]
+            ),
+        )
+    return None
+
+
+def _part_paid(
+    slip_total: Decimal | None, parts: list[Decimal], tips: list[Decimal]
+) -> tuple[Decimal, bool] | None:
+    """``(card part, with the tip)`` a slip's total pays, or None."""
+    if slip_total is None:
+        return None
+    for extra in (Decimal("0"), *tips):
+        for part in parts:
+            if abs(slip_total - extra - part) <= _SUM_TOLERANCE:
+                return part, extra > 0
+    return None
+
+
+def _split_bill_payments(
+    receipt: dict[str, Any], slips: list[tuple[dict[str, Any], Decimal, bool]]
+) -> list[dict[str, Any]]:
+    """The bill's own parts, each completed by the slip that pays it. A slip
+    paying a part plus the tip gives its own amount; a further copy of a slip
+    (the same code: the one printed before the tip, a second photo) adds nothing."""
+    payments = _payment_entries(receipt.get("atoms", []))
+    amounts = [None if _is_cashlike(p) else _payment_amount(p) for p in payments]
+    settled: set[int] = set()
+    seen: set[Any] = set()
+    for slip, part, with_tip in sorted(slips, key=lambda s: not s[2]):
+        at = next(
+            (i for i, a in enumerate(amounts) if a == part and i not in settled), None
+        )
+        own = _extract_payments(slip.get("atoms", []))
+        code = own[0].get("auth_code") if own else None
+        if at is None or (code and code in seen):
+            continue
+        settled.add(at)
+        seen.add(code)
+        if not own:  # the slip prints its total only
+            own = [{"amount": str(_extract_total(slip.get("atoms", [])))}]
+        if with_tip:
+            payments[at] = _merge_payment(own[0], payments[at])
+        else:
+            payments[at] = _merge_payment(payments[at], own[0])
+    return payments
 
 
 def _slip_matches_receipt(bundles: list[dict[str, Any]]) -> bool:
@@ -551,7 +626,10 @@ def _slip_matches_receipt(bundles: list[dict[str, Any]]) -> bool:
             continue
         for receipt in receipts:
             r_total, r_day, r_clock = _bundle_stamp(receipt)
-            if r_clock is None or s_total not in (r_total, _split_card_part(receipt)):
+            if r_clock is None or s_total not in (
+                r_total,
+                *_split_card_parts(receipt),
+            ):
                 continue
             if s_day and r_day and s_day != r_day:
                 continue
@@ -602,7 +680,12 @@ def _collapse_multi(
     # registry identity (a card terminal's label the owner linked to the
     # company), makes the documents one vendor under any names. It never
     # replaces the amount: that still scores on its own below.
-    tip_paid = bool(totals) and _tip_closes_gap(totals, all_atoms)
+    split = _split_tender(bundles)
+    tip_paid = (
+        split.total > max(totals)
+        if split
+        else bool(totals) and _tip_closes_gap(totals, all_atoms)
+    )
     # A tip slip may pay another registration's unpaid bill (the join stays),
     # but two different registrations never corroborate the vendor.
     conflicting = _bundles_print_conflicting_registrations(bundles)
@@ -630,11 +713,11 @@ def _collapse_multi(
             # one minute.
             if vendor_ok and _duplicate_copies_agree(bundles):
                 confidence += Decimal("0.2")
+        elif split:
+            # The slips paid the card parts of a bill paid partly in cash.
+            confidence += Decimal("0.4")
         elif tip_paid:
             # The card slip paid the receipt total plus its tip item.
-            confidence += Decimal("0.4")
-        elif _split_tender_paid(bundles):
-            # The slips paid the card part of a bill paid partly in cash.
             confidence += Decimal("0.4")
         elif payment_amounts and _amounts_sum_to(payment_amounts, max_total):
             confidence += Decimal("0.3")
@@ -649,6 +732,13 @@ def _collapse_multi(
 
     # Collapse
     total = max(totals) if totals else None
+    if split:
+        total, payments = split.total, split.payments
+    elif BundleType.PAYMENT_RECORD.value not in bundle_types:
+        # Photos of one bill: its own parts, two equal ones included.
+        bill = next((b for b in bundles if _split_card_parts(b)), None)
+        if bill is not None:
+            payments = _payment_entries(bill.get("atoms", []))
     # Duplicate baskets (the same receipt scanned twice, now merged into one
     # cloud by the broadened formation candidate set) must not double the line
     # items: pick item atoms from non-duplicate bundles only.
@@ -966,7 +1056,12 @@ def _extract_date(atoms: list[dict[str, Any]]) -> date | None:
 
 
 def _extract_payments(atoms: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Extract payment details from atom list."""
+    """Payment details of an atom list, one entry per charge."""
+    return _dedupe_payments(_payment_entries(atoms))
+
+
+def _payment_entries(atoms: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The payment details of every payment atom."""
     payments = []
     for atom in atoms:
         atype = atom.get("atom_type", "")
@@ -987,7 +1082,7 @@ def _extract_payments(atoms: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 payment["change_due"] = data["change_due"]
             if payment:
                 payments.append(payment)
-    return _dedupe_payments(payments)
+    return payments
 
 
 def _payment_amount(p: dict[str, Any]) -> Decimal | None:
@@ -1271,6 +1366,8 @@ def _extract_items(
             item.confirmed_fields = list(confirmed)
             if "category_path" in confirmed:
                 item.category_path = confirmed["category_path"]
+                if not item.category and "category" not in confirmed:
+                    item.category = leaf_of(confirmed["category_path"]).title()
             if "comparable_name" in confirmed:
                 item.comparable_name = confirmed["comparable_name"]
             item.enrichment_source = "user_confirmed"

@@ -138,6 +138,7 @@ class TestExtractionFailureReporting:
     def test_process_group_reports_vision_error(
         self, db_manager, tmp_path: Path
     ) -> None:
+        from alibi.db.models import DocumentType
         from alibi.extraction.vision import VisionExtractionError
         from alibi.processing.pipeline import ProcessingPipeline
 
@@ -146,9 +147,15 @@ class TestExtractionFailureReporting:
         group.mkdir()
         pages = [self._write_image(group / f"p{i}.jpg") for i in (1, 2)]
 
-        with patch(
-            "alibi.processing.pipeline.extract_from_images",
-            side_effect=VisionExtractionError("Invalid JSON in response: x"),
+        # The type detection would ask a running local Ollama about blank pages.
+        with (
+            patch.object(
+                pipeline, "_detect_document_type", return_value=DocumentType.RECEIPT
+            ),
+            patch(
+                "alibi.processing.pipeline.extract_from_images",
+                side_effect=VisionExtractionError("Invalid JSON in response: x"),
+            ),
         ):
             result = pipeline.process_document_group(group, pages)
 

@@ -232,6 +232,24 @@ def test_reextract_recovers_items_preserving_key(db: DatabaseManager) -> None:
     assert res.coverage_after > res.coverage_before
 
 
+def test_reextract_model_cannot_exclude_a_line(db: DatabaseManager) -> None:
+    fact_id, _cloud_id, _doc_id = _seed_under_extracted_fact(db)
+
+    def structurer(raw_text: str, doc_type: str) -> dict:
+        out = _richer_structurer(raw_text, doc_type)
+        out["line_items"][1]["excluded"] = True
+        out["line_items"][2]["confirmed"] = ["name"]
+        return out
+
+    res = rx.reextract_fact(
+        db, fact_id, apply=True, structurer=structurer, sync_yaml=False
+    )
+    items = db.fetchall(
+        "SELECT name FROM fact_items WHERE fact_id = ?", (res.new_fact_id,)
+    )
+    assert {i["name"] for i in items} == {"Milk", "Bread", "Eggs"}
+
+
 def test_reextract_restores_canonical_vendor_key(db: DatabaseManager) -> None:
     """A canonical key from identity clustering must survive re-collapse.
 

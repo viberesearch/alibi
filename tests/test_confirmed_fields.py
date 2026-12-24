@@ -17,7 +17,7 @@ import yaml
 
 from alibi.atoms.parser import parse_extraction
 from alibi.db.connection import DatabaseManager
-from alibi.extraction.yaml_cache import write_yaml_cache
+from alibi.extraction.yaml_cache import OWNER_ONLY_DOCUMENT_KEYS, write_yaml_cache
 from alibi.processing.pipeline import ProcessingPipeline, compute_file_hash
 from alibi.services import confirmed_fields as cf
 from alibi.services.ingestion import check_yaml_changed
@@ -53,7 +53,13 @@ def _ingest(db: DatabaseManager, tmp_path: Path, name: str, data: dict) -> Path:
     src = tmp_path / "inbox" / f"{name}.jpg"
     src.parent.mkdir(exist_ok=True)
     src.write_bytes(b"synthetic-" + name.encode())
-    write_yaml_cache(src, data, "receipt", file_hash=compute_file_hash(src))
+    # The owner marks a document in its YAML; an extraction cannot carry the mark.
+    marks = {k: data[k] for k in OWNER_ONLY_DOCUMENT_KEYS if k in data}
+    path = write_yaml_cache(src, data, "receipt", file_hash=compute_file_hash(src))
+    if marks:
+        assert path is not None
+        stored = yaml.safe_load(path.read_text())
+        path.write_text(yaml.safe_dump({**stored, **marks}, sort_keys=False))
     result = ProcessingPipeline(db).ingest_from_yaml(db, src)
     assert result.success, result.error
     return src
@@ -815,3 +821,19 @@ def test_extraction_output_cannot_confirm_itself(
     src2.write_bytes(b"synthetic-2")
     write_yaml_cache(src2, alt, "receipt", file_hash=compute_file_hash(src2))
     assert "confirmed" not in alt["items"][0]
+
+
+def test_a_confirmed_path_fills_the_blank_category(
+    db: DatabaseManager, tmp_path: Path
+) -> None:
+    """78 confirmed items had a category path and no category (2026-12-24)."""
+    src = _ingest(db, tmp_path, "r", _receipt([dict(MILK), dict(BREAD)]))
+    path = _yaml_of(db, src)
+    stored = yaml.safe_load(path.read_text())
+    for line, own in zip(stored["line_items"], (None, "Dairy")):
+        line.update(category_path="food > dairy > cheese", confirmed=["category_path"])
+        line["category"] = own
+    path.write_text(yaml.safe_dump(stored, sort_keys=False))
+    _reingest(db, src)
+    assert _item(db, "Milk")["category"] == "Cheese"
+    assert _item(db, "Rye")["category"] == "Dairy"

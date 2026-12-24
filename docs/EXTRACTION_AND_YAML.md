@@ -75,6 +75,8 @@ A fact and its items are rebuilt from the atoms, and the atoms from the YAML, so
 - **Unreliable item names** are marked with the top-level keys `items_unreliable: true` and `items_unreliable_reason` (an owner or repair edit, then `lt reingest`). The fact keeps its items and amounts at `needs_review`, but its items leave item-level analytics and enrichment; see [FACT_STATUS_AND_DEDUP.md](FACT_STATUS_AND_DEDUP.md).
 - **A fixed vendor, date, time or country** (`update_fact`, `correct_vendor`) is written to the document's top-level key and to its atom. The document is the first whose patched atoms make a simulated collapse show the value; when one photo renamed alone would leave the cloud without a shared vendor, the photos that agreed are patched together. A fixed amount is not written back.
 
+- **Only edits can write these keys.** `write_yaml_cache` (and re-extraction, for the lines) drops `confirmed`, `reconciled_from`, `excluded`, `excluded_reason` (lines) and `items_unreliable`, `items_unreliable_reason` (document) from an extraction, so a model or text on the photo cannot set them.
+
 ### Re-extraction
 
 `lt enrich reextract` replaces a document's line items with a new reading of its cached OCR text. The confirmed and removed lines of the old atoms move to the new line with the same name and total (else the only line with the same total and a close name); the report lists any that found no line. The new list is written to the YAML as text (other keys and comments stay), the hash, the item atoms and `raw_extraction` change in one transaction, and a document whose YAML has edits not yet ingested is left as it was and reported. `--no-yaml-sync` is refused for a document with confirmed or removed lines; without them it runs and the report lists the documents whose YAML now differs from the DB.
@@ -106,3 +108,7 @@ The printed total is the check on the item list at four points:
 `item_verifier.verify_items` returns `flags` and `corrections` indexed into the list it leaves (garbage rows removed); `removed_indices` stays in original coordinates. NaN and infinity in item numbers count as missing.
 
 Parser rules (amounts, times, dates, slips, service charge): [PARSER_RULES.md](PARSER_RULES.md).
+
+## Rows that print their own check
+
+Without a known table layout, rows printing quantity x price = total (`Cola 2 x 1.50 3.00`) are read as the item list when every such row multiplies out and together they sum to the printed total, and no other priced line stands above them or before the total (`_extract_checked_rows`). A discount on the whole order (`Take away 20% -20% -3.00`) becomes a negative item, category `adjustment > discount`, unless the receipt has a labelled discount, which stays in the `discount` field (`_record_order_discount`).
