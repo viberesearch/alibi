@@ -22,6 +22,7 @@ from itertools import combinations
 from typing import Any, Callable
 from uuid import uuid4
 
+from alibi.atoms.parser import is_card_method
 from alibi.db.connection import DatabaseManager
 from alibi.db.models import (
     AtomType,
@@ -134,9 +135,9 @@ class BundleSummary:
     # A line names a card and prints that amount ("VISA : $34.31"), not only a
     # payment method (a footer "We accept VISA" sets one too).
     card_paid_printed: bool = False
-    # The card part of a bill paid partly in cash ("CASH 21.00 / CHARGE1
-    # 102.18"): its card slip prints only this amount.
-    split_card: Decimal | None = None
+    # The card parts of a bill paid partly in cash ("CASH 21.00 / CHARGE1
+    # 102.18"): each card slip prints only one of these amounts.
+    split_cards: tuple[Decimal, ...] = ()
     event_date: date | None = None
     event_time: str | None = None  # HH:MM:SS, if printed
     currency: str = "EUR"
@@ -282,7 +283,8 @@ def _resolve_tips(
     A tip match (``SUM_OF_PARTS``) is dropped when two clouds offer one (two
     receipts the slip could pay), or when the cloud already holds a bundle of
     the new bundle's kind (the receipt already has its slip, or the slip its
-    receipt). The kept one records the tip for ``add_tip_atom``.
+    receipt). A bill with two or more card parts takes one slip for each. The
+    kept one records the tip for ``add_tip_atom``.
     """
     real = [
         m
@@ -291,6 +293,8 @@ def _resolve_tips(
     ]
     same_amount = any(
         e.cloud_id and (pair := tip_between(bundle, e)) is not None and pair[0] == 0
+        # a card part that happens to equal another shop's slip is no match
+        and (not _pays_a_part(bundle, e) or _can_pay_a_part(bundle, e))
         for e in existing_bundles
     )
     if real or same_amount:  # an amount match exists: no tip guessing
@@ -341,8 +345,12 @@ def _resolve_tips(
             del tips[cid]
             del per_cloud[cid]
     for cid in list(tips):
-        if len(tips) > 1 or any(
-            m.bundle_type in kind and not _slip_copy(bundle, m) for m in members_of[cid]
+        if len(tips) > 1 or (
+            any(
+                m.bundle_type in kind and not _slip_copy(bundle, m)
+                for m in members_of[cid]
+            )
+            and not _pays_an_open_part(bundle, members_of[cid])
         ):
             del per_cloud[cid]
             continue
@@ -582,8 +590,8 @@ def extract_bundle_summary(
                 try:
                     summary.card_paid = Decimal(str(data["amount"]))
                     summary.card_paid_printed = bool(data.get("paid_line"))
-                    if data.get("split"):
-                        summary.split_card = summary.card_paid
+                    if data.get("split") and is_card_method(method):
+                        summary.split_cards += (summary.card_paid,)
                 except InvalidOperation, ValueError, KeyError, TypeError:
                     pass
 
@@ -899,6 +907,9 @@ def tip_between(a: BundleSummary, b: BundleSummary) -> tuple[Decimal, str] | Non
       amount gives a tip of 0: no tip is guessed for the slip then
       (``_resolve_tips``); the pair is scored by the usual rules.
 
+    A bill paid partly in cash prints its card part, so its slip pays that part
+    plus a printed tip; an unprinted one is never guessed there.
+
     Either way: same currency and day, and the slip printed from 2 minutes
     before to 4 hours after the receipt (a bill is paid after it is printed).
     """
@@ -919,6 +930,15 @@ def tip_between(a: BundleSummary, b: BundleSummary) -> tuple[Decimal, str] | Non
     if ts is not None and tr is not None:
         if not (-_TIP_SLIP_BEFORE_MIN <= ts - tr <= _TIP_SLIP_AFTER_MIN):
             return None
+    if receipt.split_cards:
+        if _pays_the_card_part(slip, receipt):
+            return Decimal("0"), slip.bundle_id
+        if slip.tip is not None and any(
+            slip.tip > 0 and abs(slip.amount - slip.tip - part) <= _AMOUNT_TOLERANCE
+            for part in receipt.split_cards
+        ):
+            return slip.tip, slip.bundle_id
+        return None
     if slip.tip is not None:  # printed: a tip, or 0 for a zero tip / a refund
         if slip.tip > 0 and (
             abs(slip.amount - slip.tip - receipt.amount) <= _AMOUNT_TOLERANCE
@@ -1006,7 +1026,7 @@ def _amount_score(
     if a.currency != b.currency:
         return Decimal("0"), None
 
-    if _pays_the_card_part(a, b) or _pays_the_card_part(b, a):
+    if _pays_a_part(a, b):
         # Just below a whole-total match: a slip that pays another bill's
         # whole total that day pays that bill.
         return Decimal("0.9"), CloudMatchType.EXACT_AMOUNT
@@ -1028,20 +1048,63 @@ def _second_bill_of_a_split(a: BundleSummary, b: BundleSummary) -> bool:
     that amount (another table, another shop) into the cloud."""
     if a.bundle_type not in _RECEIPT_TYPES or b.bundle_type not in _RECEIPT_TYPES:
         return False
-    if a.split_card is None and b.split_card is None:
+    if not a.split_cards and not b.split_cards:
         return False
     return not _receipt_copy(a, b)
 
 
 def _pays_the_card_part(slip: BundleSummary, receipt: BundleSummary) -> bool:
-    """A card slip paying exactly the card part of a bill paid partly in cash."""
+    """A card slip paying exactly a card part of a bill paid partly in cash."""
     return (
         slip.bundle_type == BundleType.PAYMENT_RECORD
         and receipt.bundle_type in _RECEIPT_TYPES
-        and receipt.split_card is not None
         and slip.amount is not None
-        and abs(slip.amount - receipt.split_card) <= _AMOUNT_TOLERANCE
+        and any(
+            abs(slip.amount - part) <= _AMOUNT_TOLERANCE for part in receipt.split_cards
+        )
     )
+
+
+def _pays_a_part(a: BundleSummary, b: BundleSummary) -> bool:
+    """One is the card slip of a card part of the other."""
+    return _pays_the_card_part(a, b) or _pays_the_card_part(b, a)
+
+
+def _can_pay_a_part(a: BundleSummary, b: BundleSummary) -> bool:
+    """The card slip of a card part of the other, by the rules every pair of the
+    same amount passes: no other shop's name, no other time."""
+    return _pays_a_part(a, b) and not _name_veto(a, b) and not _time_conflict(a, b)
+
+
+def _pays_an_open_part(slip: BundleSummary, members: list[BundleSummary]) -> bool:
+    """The slip pays a card part, plus its printed tip, that no other slip of the
+    cloud pays yet."""
+
+    def part_of(s: BundleSummary, parts: list[Decimal]) -> Decimal | None:
+        if s.amount is None:
+            return None
+        for paid in (s.amount, s.amount - (s.tip or 0)):
+            for part in parts:
+                if abs(paid - part) <= _AMOUNT_TOLERANCE:
+                    return part
+        return None
+
+    if slip.bundle_type != BundleType.PAYMENT_RECORD:
+        return False
+    others: list[BundleSummary] = []
+    for m in members:
+        if m.bundle_type == BundleType.PAYMENT_RECORD and not any(
+            _slip_copy(m, o) for o in [slip, *others]
+        ):
+            others.append(m)
+    for receipt in members:
+        left = list(receipt.split_cards)
+        for other in others:
+            if (part := part_of(other, left)) is not None:
+                left.remove(part)
+        if part_of(slip, left) is not None:
+            return True
+    return False
 
 
 def _parse_hhmm(t: str) -> int | None:
@@ -1691,7 +1754,9 @@ def find_split_tip_partner(
     A bill and the card slip paying it plus a tip (``tip_between``) sit in two
     clouds when each half joined a photo of itself first: a re-ingested slip
     matches its own copy exactly, and that real match keeps the weaker tip
-    match out (``_resolve_tips``). Returns the other cloud when all hold:
+    match out (``_resolve_tips``). So do a bill paid partly in cash and the
+    slip of its card part, when the photo that shows the parts came last.
+    Returns the other cloud when all hold:
 
     - the bundle's cloud holds only the bundle and photos of it (at least two
       documents: a cloud of one is formation's own decision);
@@ -1716,7 +1781,7 @@ def find_split_tip_partner(
         found = tip_between(bundle, e)
         if found is None:
             continue
-        if found[0] <= 0:
+        if found[0] <= 0 and not _can_pay_a_part(bundle, e):
             return None  # a partner of the same amount: no tip guessing
         offers.add(e.cloud_id)
     if len(offers) != 1:
@@ -1734,7 +1799,10 @@ def find_split_tip_partner(
         for e in existing_bundles
         if e.cloud_id not in (None, cloud_id, other_id)
         and e.bundle_type not in partner_kind
-        and any((t := tip_between(e, p)) is not None and t[0] > 0 for p in other)
+        and any(
+            (t := tip_between(e, p)) is not None and (t[0] > 0 or _can_pay_a_part(e, p))
+            for p in other
+        )
     }
     return None if rivals else other_id
 
@@ -1745,23 +1813,38 @@ def cloud_tip(members: list[BundleSummary]) -> tuple[Decimal, str] | None:
     A cloud holding a receipt (photos of one) and a card slip that pays it
     plus a tip (``tip_between``) lists the tip as an item of the slip, so the
     purchase's items add up to what was paid. None when a member already
-    carries the Tip item, when the receipts disagree on the total, or when no
+    carries the Tip item (each slip of a bill with several card parts has its own), when the receipts disagree on the total, or when no
     slip pays more than the receipt. The lowest slip bundle id gets it, so
     the choice does not depend on the order the bundles were placed.
     """
-    if any(m.has_tip_item for m in members):
-        return None
     receipts = [m for m in members if m.bundle_type in _RECEIPT_TYPES]
+    tipped = [m for m in members if m.has_tip_item]
+    if tipped and (
+        any(m in receipts for m in tipped) or not any(r.split_cards for r in receipts)
+    ):
+        return None
     slips = sorted(
-        (m for m in members if m.bundle_type == BundleType.PAYMENT_RECORD),
+        (
+            m
+            for m in members
+            if m.bundle_type == BundleType.PAYMENT_RECORD
+            # one tip per payment: not for a photo or a copy of a tipped slip
+            and not any(
+                _slip_copy(m, t) or (m.amount, m.tip) == (t.amount, t.tip)
+                for t in tipped
+            )
+        ),
         key=lambda m: m.bundle_id,
     )
     if not receipts or not slips:
         return None
     if not all(_receipt_copy(receipts[0], r) for r in receipts):
         return None
+    # Photos of one bill can disagree on its payments: any of them may show the
+    # card part the slip pays.
     for slip in slips:
-        found = tip_between(slip, receipts[0])
-        if found is not None and found[0] > 0:
-            return found[0], slip.bundle_id
+        for receipt in receipts:
+            found = tip_between(slip, receipt)
+            if found is not None and found[0] > 0:
+                return found[0], slip.bundle_id
     return None

@@ -433,7 +433,7 @@ _TIME_ZONE_RE = re.compile(r"(?<=[\dM])\s+[PMCE][SD]T(?![A-Z0-9])")
 # digit-letter-digit). A US ZIP is digits only, so the two never collide.
 _CA_PROVINCES = "ON|QC|BC|AB|MB|SK|NS|NB|NL|PE|YT|NT|NU"
 _CA_POSTAL_RE = re.compile(
-    rf"(?<![A-Z0-9])(?:{_CA_PROVINCES})\.?\s+[A-Z]\d[A-Z]\s?\d[A-Z]\d(?![A-Z0-9])"
+    rf"(?<![A-Z0-9])(?:{_CA_PROVINCES})\.?,?\s+[A-Z]\d[A-Z]\s?\d[A-Z]\d(?![A-Z0-9])"
 )
 _CA_AREA_CODES = frozenset(
     "204 226 236 249 250 263 289 306 343 354 365 367 368 382 403 416 418 431 437 "

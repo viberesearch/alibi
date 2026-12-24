@@ -376,9 +376,9 @@ def gemini_batch(limit: int, threshold: float, dry_run: bool) -> None:
 
         # The model's hour can miss a printed AM/PM marker: check it against
         # the stored OCR text before merging.
-        from alibi.extraction.text_parser import finalize_time
+        from alibi.extraction.text_parser import finalize_reading
 
-        finalize_time(result, original_data.get("raw_text"))
+        finalize_reading(result, original_data.get("raw_text"))
 
         # Merge Gemini result into existing YAML (preserve _meta, raw_text)
         merged = dict(original_data)
@@ -439,9 +439,9 @@ def gemini_vision(path: str, doc_type: str) -> None:
 
     # Same time rules as the pipeline (printed AM/PM, valid hour); the model's
     # own transcription is the only text to check against.
-    from alibi.extraction.text_parser import finalize_time
+    from alibi.extraction.text_parser import finalize_reading
 
-    finalize_time(result, result.get("raw_text"))
+    finalize_reading(result, result.get("raw_text"))
 
     import json
 

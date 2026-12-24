@@ -68,7 +68,7 @@ Applying a MERGE (`--apply`) attaches the redundant twin's documents to the keep
 
 ## Ambiguous dates
 
-`disambiguate_date` resolves `05/02/2026` in this order: rule 0 a template hint; rule 1 a reading in the future is dropped when the other is not; then the printed convention of the document's country: day first everywhere except `US` (month first); `CA` prints both and keeps the proximity rules; an unknown country keeps them too, except that a dot-separated date (`03.01.2026`) is always day first. The photo's file date only breaks ties when no convention applies, so one receipt scanned twice gets one date. A country that comes only from the inbox folder default (`country_basis: folder`) is a guess and does not count. Already-ISO and month-name dates are never touched.
+`disambiguate_date` resolves `05/02/2026` in this order: rule 0 a template hint; rule 1 a reading in the future is dropped when the other is not; then the printed convention of the document's country: day first everywhere except `US` (month first); `CA` prints three orders and has its own rule ([US_RECEIPTS.md](US_RECEIPTS.md#canada-round-9)); an unknown country keeps the proximity rules, except that a dot-separated date (`03.01.2026`) is always day first. The photo's file date only breaks ties when no convention applies, so one receipt scanned twice gets one date. A country that comes only from the inbox folder default (`country_basis: folder`) is a guess and does not count. Already-ISO and month-name dates are never touched.
 
 ## Re-ingest guard
 

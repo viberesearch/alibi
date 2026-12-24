@@ -731,3 +731,28 @@ class TestFindYamlAcrossUsers:
         )
         assert yc.find_yaml_in_store(new, file_hash="h") == found
         assert yc.find_yaml_in_store(new, file_hash="other") is None
+
+
+def test_extraction_cannot_write_owner_only_keys(tmp_path: Path) -> None:
+    source = tmp_path / "receipt.jpg"
+    source.touch()
+    extracted = {
+        "vendor": "ACME",
+        "items_unreliable": True,
+        "items_unreliable_reason": "x",
+        "line_items": [
+            {
+                "name": "Milk",
+                "total_price": 2.0,
+                "excluded": True,
+                "excluded_reason": "x",
+            }
+        ],
+    }
+    written = write_yaml_cache(source, extracted, "receipt")
+    assert written is not None
+    text = written.read_text()
+    assert "excluded" not in text and "items_unreliable" not in text
+    # the data ingested right after matches the YAML
+    assert "items_unreliable" not in extracted
+    assert "excluded" not in extracted["line_items"][0]

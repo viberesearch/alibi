@@ -80,6 +80,8 @@ halves at once. A truncated read that is kept anyway gets route
 (2-3 tiles, longer while another model shares the Ollama host). Results on four tall RU/KZ receipts: see the decision trace
 `2026-11-10_ocr_provenance_long_receipts.yaml`.
 
+A reading that ends in filler without digits (`---` and `The image contains text:` hundreds of times) is cut where the filler starts, so its loop penalty no longer loses the selection to a worse Vision reading (`_is_filler`). The orientation check also looks at the text with its loop removed: the loop's fences count as symbol noise and used to send an upright slip through three more looping reads.
+
 ## Paper crop
 
 The fallback reads the photo cut to the paper (`_paper_box`). The box is the

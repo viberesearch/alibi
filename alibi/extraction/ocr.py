@@ -1299,10 +1299,22 @@ def _trim_repetition_loop(text: str) -> str:
     # A loop repeats one block in order. Lines that only recur in any order
     # (a bulk receipt of three products, its footer cut off) are purchases.
     tail = keys[cut:]
-    if _periodic_suffix_len(tail) < 0.8 * len(tail):
+    if not _is_filler(tail) and _periodic_suffix_len(tail) < 0.8 * len(tail):
         return text
     logger.info("OCR repetition loop trimmed: kept %d of %d lines", cut, len(idx))
     return "\n".join(raw[: idx[cut - 1] + 1])
+
+
+def _is_filler(lines: list[str]) -> bool:
+    """A long run of ruled lines and up to three phrases, none with a digit.
+
+    glm-ocr ends some receipts with "---" / "The image contains text:" hundreds of
+    times, the rules in runs of uneven length, so the block is not periodic.
+    Purchases always print a number.
+    """
+    if len(lines) < 20 or any(ch.isdigit() for ln in lines for ch in ln):
+        return False
+    return len({ln for ln in lines if any(ch.isalpha() for ch in ln)}) <= 3
 
 
 def _cut_to_first_period(text: str) -> str:
@@ -1830,8 +1842,11 @@ def _ocr_with_retry_inner(
     # 4-way sweep when the read is short OR looks mis-oriented (script-
     # incoherent / symbol-noisy), and keep the orientation that reads the most
     # DISTINCT priced lines so hallucination loops never win.
+    # A repetition loop is judged once: its "```" / "---" lines are symbol
+    # noise, and each rotation of an upright slip would loop to the cap again.
+    once = _dedupe_loop(_clean_ocr_hallucinations(best_text))
     if config.ocr_orientation_sweep and (
-        len(best_text) < MIN_OCR_CHARS or _orientation_suspect(best_text)
+        len(best_text) < MIN_OCR_CHARS or _orientation_suspect(once)
     ):
         rot_text, rot_deg = _try_rotations(
             image_path, model, ollama_url, timeout, base_text=best_text

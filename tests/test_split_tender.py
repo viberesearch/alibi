@@ -5,6 +5,7 @@ Synthetic receipts only.
 
 from __future__ import annotations
 
+import json
 from decimal import Decimal
 from pathlib import Path
 
@@ -13,7 +14,7 @@ import pytest
 from alibi.atoms.parser import split_payments
 from alibi.db.connection import DatabaseManager
 from alibi.extraction.text_parser import parse_ocr_text
-from tests.test_tip_matching import _facts, _ingest, _slip
+from tests.test_tip_matching import _facts, _ingest, _items, _slip
 
 SHOP = "SAMPLE SOUVENIRS\n44 RUE SAMPLE\nQUEBEC, QC G1K 4G8\n27/04/2026 6:56PM\n"
 
@@ -162,3 +163,201 @@ def test_a_second_bill_of_the_card_part_amount_stays_its_own_purchase(
         Decimal("102.18"),
         Decimal("123.18"),
     ]
+
+
+# --- limits lifted 2026-12-24: tips, disagreeing photos, three parts ----------
+
+
+def _totals(db: DatabaseManager) -> list[Decimal]:
+    return sorted(Decimal(str(f["total_amount"])) for f in _facts(db))
+
+
+def _tipped_slip() -> dict:
+    slip = _slip(
+        "112.18",
+        "19:05:07",
+        "AMOUNT $102.18\nTIP $10.00\nTOTAL $112.18\nAPPROVED",
+        date="2026-04-27",
+    )
+    slip.update(vendor="SAMPLE SOUVENIRS", currency="CAD")
+    return slip
+
+
+def _paid(fact: dict) -> list[Decimal]:
+    return sorted(Decimal(str(p["amount"])) for p in json.loads(fact["payments"]))
+
+
+@pytest.mark.parametrize("order", ["BT", "TB", "BST", "BTS", "SBT", "TBS"])
+def test_a_tip_on_the_slip_of_a_split_bill(
+    db: DatabaseManager, tmp_path: Path, order: str
+) -> None:
+    copy = _card_slip()
+    for doc in (copy, tipped := _tipped_slip()):
+        doc["authorization_code"] = "123456"
+    docs = {"B": _bill(), "S": copy, "T": tipped}
+    for key in order:
+        _ingest(db, tmp_path, key, docs[key])
+    (fact,) = _facts(db)
+    assert Decimal(str(fact["total_amount"])) == Decimal("133.18")
+    assert _items(db, fact["id"])["Tip"][0] == 10.0
+    assert _paid(fact) == [Decimal("21"), Decimal("112.18")]
+
+
+def test_an_unprinted_tip_on_a_split_bill_is_not_guessed(
+    db: DatabaseManager, tmp_path: Path
+) -> None:
+    _ingest(db, tmp_path, "bill", _bill())
+    _ingest(db, tmp_path, "slip", _card_slip("112.18"))
+    assert _totals(db) == [Decimal("112.18"), Decimal("123.18")]
+
+
+@pytest.mark.parametrize("order", ["PQS", "QPS", "SQP"])
+def test_one_photo_that_shows_the_card_part_is_enough(
+    db: DatabaseManager, tmp_path: Path, order: str
+) -> None:
+    other = _bill()
+    del other["payments"]
+    other["payment_method"] = "card"
+    docs = {"P": _bill(), "Q": other, "S": _card_slip()}
+    for key in order:
+        _ingest(db, tmp_path, key, docs[key])
+    (fact,) = _facts(db)
+    assert Decimal(str(fact["total_amount"])) == Decimal("123.18")
+    assert _paid(fact) == [Decimal("21"), Decimal("102.18")]
+
+
+def test_three_parts_are_read() -> None:
+    data = _parse("TOTAL $123.18\nCASH $40.00\nCHANGE DUE $19.00\nVISA $102.18\n")
+    assert data["payments"][0] == {"method": "cash", "amount": 21.0}
+    data = _parse("TOTAL $123.18\nCASH $21.00\nVISA $52.18\nMASTERCARD $50.00\n")
+    assert [p["amount"] for p in data["payments"]] == [21.0, 52.18, 50.0]
+    data = _parse("TOTAL $123.18\nCASH $21.00\nGIFT CARD $52.18\nVISA $50.00\n")
+    assert [p["method"] for p in data["payments"]] == ["cash", "gift card", "card"]
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "TOTAL $123.18\nCASH $21.00\nVISA $52.18\nMC $40.00\n",  # not the total
+        "TOTAL $123.18\nVISA $52.18\nMC $50.00\nDEBIT $21.00\n",  # no cash part
+        "TOTAL $123.18\nCASH $21.00\nVISA $52.18\nTHANK YOU\nMC $50.00\n",
+    ],
+)
+def test_three_rows_that_are_no_split(tail: str) -> None:
+    assert "payments" not in _parse(tail)
+
+
+def test_two_slips_pay_the_two_card_parts(db: DatabaseManager, tmp_path: Path) -> None:
+    bill = _bill()
+    bill["payments"] = [
+        {"method": "cash", "amount": 21.0},
+        {"method": "card", "amount": 52.18},
+        {"method": "card", "amount": 50.0},
+    ]
+    _ingest(db, tmp_path, "bill", bill)
+    _ingest(db, tmp_path, "one", _card_slip("52.18"))
+    _ingest(db, tmp_path, "two", _card_slip("50.00"))
+    (fact,) = _facts(db)
+    assert Decimal(str(fact["total_amount"])) == Decimal("123.18")
+    assert _paid(fact) == [Decimal("21"), Decimal("50"), Decimal("52.18")]
+
+
+# --- adversarial review 2026-12-24 ------------------------------------------
+
+
+def _three_parts(one: float = 52.18, two: float = 50.0) -> dict:
+    bill = _bill()
+    cash = round(123.18 - one - two, 2)
+    bill["payments"] = [
+        {"method": "cash", "amount": cash},
+        {"method": "card", "amount": one},
+        {"method": "card", "amount": two},
+    ]
+    return bill
+
+
+def _part_slip(amount: str, code: str, tip: str | None = None) -> dict:
+    slip = _card_slip(amount)
+    slip["authorization_code"] = code
+    if tip:
+        base = Decimal(amount) - Decimal(tip)
+        slip["raw_text"] = (
+            f"AMOUNT ${base}\nTIP ${tip}\nTOTAL ${amount}\nAPPROVED CODE {code}"
+        )
+    return slip
+
+
+@pytest.mark.parametrize("order", ["BST", "BTS", "SBT", "TBS", "STB"])
+@pytest.mark.parametrize("vendor", ["HARBOUR PHARMACY", "SAMPLE SOUVENIRS"])
+def test_a_later_purchase_photographed_twice_stays_apart(
+    db: DatabaseManager, tmp_path: Path, order: str, vendor: str
+) -> None:
+    slip = _part_slip("102.18", "111111")
+    slip.update(vendor=vendor, time="21:26:00")
+    docs = {"B": _bill(), "S": slip, "T": dict(slip)}
+    for key in order:
+        _ingest(db, tmp_path, key, docs[key])
+    assert _totals(db) == [Decimal("102.18"), Decimal("123.18")]
+
+
+@pytest.mark.parametrize("order", ["BST", "BTS", "SBT", "TBS"])
+@pytest.mark.parametrize("first_tip", [None, "5.00"])
+def test_each_card_part_may_have_its_own_tip(
+    db: DatabaseManager, tmp_path: Path, order: str, first_tip: str | None
+) -> None:
+    first = "57.18" if first_tip else "52.18"
+    docs = {
+        "B": _three_parts(),
+        "S": _part_slip(first, "111111", first_tip),
+        "T": _part_slip("56.00", "222222", "6.00"),
+    }
+    for key in order:
+        _ingest(db, tmp_path, key, docs[key])
+    (fact,) = _facts(db)
+    assert _paid(fact) == [Decimal("21"), *sorted([Decimal(first), Decimal("56")])]
+    assert Decimal(str(fact["total_amount"])) == sum(_paid(fact))
+
+
+def test_a_card_part_does_not_block_another_shops_tip(
+    db: DatabaseManager, tmp_path: Path
+) -> None:
+    bistro = {**_bill(), "vendor": "RIVER BISTRO", "total": 95.0, "time": "18:50"}
+    del bistro["payments"]
+    bistro["line_items"] = [{"name": "Dinner", "quantity": 1, "total_price": 95.0}]
+    slip = _card_slip("102.18")
+    slip.update(vendor="RIVER HOLDINGS LTD", time="19:20:00")
+    for key, doc in (("B", _bill()), ("X", bistro), ("S", slip)):
+        _ingest(db, tmp_path, key, doc)
+    assert _totals(db) == [Decimal("102.18"), Decimal("123.18")]
+
+
+def test_equal_parts_of_a_bill_photographed_twice(
+    db: DatabaseManager, tmp_path: Path
+) -> None:
+    for key in "BC":
+        _ingest(db, tmp_path, key, _three_parts(50.0, 50.0))
+    (fact,) = _facts(db)
+    assert _paid(fact) == [Decimal("23.18"), Decimal("50"), Decimal("50")]
+
+
+def test_two_photos_of_one_slip_settle_one_part(
+    db: DatabaseManager, tmp_path: Path
+) -> None:
+    slip = {**_part_slip("50.00", "111111"), "card_last4": "1111"}
+    for key, doc in (("B", _three_parts(50.0, 50.0)), ("S", slip), ("T", dict(slip))):
+        _ingest(db, tmp_path, key, doc)
+    (fact,) = _facts(db)
+    cards = [p.get("card_last4") for p in json.loads(fact["payments"])]
+    assert sorted(cards, key=str) == ["1111", None, None]
+
+
+def test_a_tipped_slip_without_card_details(
+    db: DatabaseManager, tmp_path: Path
+) -> None:
+    slip = _tipped_slip()
+    for key in ("payment_method", "card_last4", "authorization_code"):
+        slip.pop(key, None)
+    _ingest(db, tmp_path, "bill", _bill())
+    _ingest(db, tmp_path, "slip", slip)
+    (fact,) = _facts(db)
+    assert _paid(fact) == [Decimal("21"), Decimal("112.18")]

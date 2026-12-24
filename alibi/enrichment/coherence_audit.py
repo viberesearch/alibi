@@ -33,6 +33,7 @@ import yaml
 
 from alibi.db.connection import DatabaseManager
 from alibi.enrichment._batch import call_enrichment_llm
+from alibi.enrichment.taxonomy import leaf_of
 
 logger = logging.getLogger(__name__)
 
@@ -348,6 +349,9 @@ def apply_coherence_fixes(
             params.append(f.suggested_category_path)
             diff_conds.append("COALESCE(category_path, '') != ?")
             diff_params.append(f.suggested_category_path)
+            # The flat category follows its path, as in every other pass.
+            sets.append("category = ?")
+            params.append(leaf_of(f.suggested_category_path).title())
         set_clause = ", ".join(sets)
         cur = conn.execute(
             f"UPDATE fact_items SET {set_clause} WHERE id = ?",  # nosec B608

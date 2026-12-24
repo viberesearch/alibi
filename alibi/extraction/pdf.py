@@ -18,7 +18,7 @@ import pdfplumber
 from alibi.config import get_config
 from alibi.extraction.prompts import get_text_structure_prompt
 from alibi.extraction.templates import ParserHints
-from alibi.extraction.text_parser import finalize_time
+from alibi.extraction.text_parser import finalize_reading
 from alibi.extraction.vision import VisionExtractionError, extract_json_from_response
 
 logger = logging.getLogger(__name__)
@@ -175,11 +175,11 @@ def extract_from_pdf(
             country=country,
             hints=hints,
         )
-        finalize_time(result, result.get("raw_text") or text)
+        finalize_reading(result, result.get("raw_text") or text)
         return result
 
     # Fall back to vision-based extraction (image-only PDFs); it applies
-    # finalize_time to its own result.
+    # finalize_reading to its own result.
     if use_vision_fallback:
         logger.debug(f"Falling back to vision extraction for {pdf_path}")
         return extract_pdf_via_vision(
@@ -469,7 +469,7 @@ def extract_pdf_via_vision(
         pdf_path, doc_type, skip_llm_threshold, country, hints, page_provs
     )
     _apply_page_provenance(extracted, page_provs, doc_type)
-    finalize_time(extracted, extracted.get("raw_text"))
+    finalize_reading(extracted, extracted.get("raw_text"))
     return extracted
 
 

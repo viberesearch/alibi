@@ -1062,3 +1062,199 @@ def test_vision_reading_of_a_rendered_us_document(name: str, tmp_path: Path) -> 
     assert data["date"] == expected["date"]
     assert data["total"] == expected["total"]
     assert len(data["line_items"]) >= 3
+
+
+# ---------------------------------------------------------------------------
+# Layouts of the first real US receipts (synthetic copies)
+# ---------------------------------------------------------------------------
+
+CLASS_FLAGS = """\
+CORNER MARKET
+Store #12
+100 Lake Rd
+Springfield, FL
+Your cashier today was Lee
+700101 Plain Bagels 4.00 FA
+700102 Paper Bags 0.20 NB
+700103 Artichokes 2.50 FA
+700104 Banana Organic 1.50 FA
+(G) 2.011b -
+(T) 0.011b
+(N) 2.00 1b x 0.75/1b
+700105 Sweet Peas 0.80 FA
+VISA 9.02
+************4242 OTHER
+12/23/26 15:35 Ref/Seq # 100200
+Auth # 100300
+++APPROVED++
+SUBTOTAL 9.00
+B-Taxable @7.500% 0.02
+A-Taxable @0.00% 0.00
+AMOUNT DUE 9.02
+TOTAL $ 9.02
+5 ITEMS
+"""
+
+CLOSED_CHECK = """\
+Lee M 12/24/2026, 1:02 PM
+Check #7 Table 12
+1 Iced Tea $4.00
+Little Ice
+2 Side Fries $16.00
+Subtotal $20.00
+Tax $1.50
+Total $21.50
+Amount Tip Payment
+VISA 4242 21.50 4.30 25.80
+Total $21.50 $4.30 $25.80
+Check Closed 1:59 PM
+"""
+
+SERVICE_CHECK = """\
+Harbor Raw Bar
+100 Pier Street
+Springfield, FL 33040
+Server: Lee H
+Check #7 Table 12
+Ordered: 12/20/26 4:07 PM
+1 CAESAR $11.00
+1 Fish Sandwich $29.00
+Subtotal $40.00
+Service (20.00%) $8.00
+Tax $3.00
+Total $51.00
+Authorization Approved
+Approval Code 100300
+Amount $51.00
+Add a Tip:
++[ ] 2%: (Tip $0.80 Total $51.80)
+"""
+
+
+def test_tax_class_flags_article_numbers_and_net_weight() -> None:
+    data = _parse(CLASS_FLAGS)
+    items = _items(data)
+    assert list(items) == [
+        "Plain Bagels",
+        "Paper Bags",
+        "Artichokes",
+        "Banana Organic",
+        "Sweet Peas",
+    ]
+    assert (data["subtotal"], data["tax"], data["total"]) == (9.0, 0.02, 9.02)
+    assert (data["tax_rate"], _sum(data)) == (7.5, 9.0)
+    assert items["Paper Bags"]["tax_rate"] == 7.5
+    assert items["Plain Bagels"]["tax_type"] == "exempt"
+    banana = items["Banana Organic"]
+    assert (banana["unit_quantity"], banana["unit_raw"]) == (2.0, "lb")
+    assert (banana["unit_price"], banana["total_price"]) == (0.75, 1.5)
+    assert "vendor_tax_id" not in data  # "ArTIChokes" is not a TIC
+
+
+def test_two_taxed_classes_add_their_amounts_not_their_rates() -> None:
+    text = CLASS_FLAGS.replace("A-Taxable @0.00% 0.00", "A-Taxable @2.00% 0.18")
+    text = text.replace("9.02", "9.20")
+    data = _parse(text)
+    assert data["tax"] == 0.2
+    assert "tax_rate" not in data
+
+
+def test_a_closed_check_includes_the_tip_that_was_paid() -> None:
+    data = _parse(CLOSED_CHECK)
+    assert (data["subtotal"], data["tax"], data["total"]) == (20.0, 1.5, 25.8)
+    tip = _items(data)["Tip"]
+    assert (tip["total_price"], tip["subcategory"]) == (4.3, "tip")
+    assert "vendor" not in data  # the check number is not a name
+
+
+def test_a_service_row_with_only_a_rate_is_a_service_charge() -> None:
+    data = _parse(SERVICE_CHECK)
+    service = _items(data)["Service (20.00%)"]
+    assert (service["total_price"], service["subcategory"]) == (8.0, "service")
+    assert (data["tax"], data["total"]) == (3.0, 51.0)
+    assert data["authorization_code"] == "100300"  # not "Approved"
+
+
+def test_one_misread_tax_digit_is_repaired_from_the_other_rows() -> None:
+    assert _parse(SERVICE_CHECK.replace("Tax $3.00", "Tax $8.00"))["tax"] == 3.0
+    # Two digits off, or a total printed once: left as read.
+    assert _parse(SERVICE_CHECK.replace("Tax $3.00", "Tax $8.40"))["tax"] == 8.4
+    once = SERVICE_CHECK.replace("Tax $3.00", "Tax $8.00").replace("Amount $51.00", "")
+    assert _parse(once)["tax"] == 8.0
+
+
+def test_gas_grade_row_and_a_welcome_line() -> None:
+    text = (
+        "WELCOME TO\nRoadside Fuel\n100 Lake Rd\nSpringfield, FL\n"
+        "12/21/2026 18:03:15\nAPPROVAL: 100300\nPUMP 1\nGRADE SPEC-EXTRA\n"
+        "GALLONS 10.000\nPRICE/GAL $ 3.500\nFUEL TOTAL $ 35.00\nCREDIT $ 35.00\n"
+        "AUTHORIZATION MODE:\nIssuer\n"
+    )
+    data = _parse(text)
+    assert data["vendor"] == "Roadside Fuel"
+    assert data["authorization_code"] == "100300"  # not "MODE"
+    (fuel,) = data["line_items"]
+    assert (fuel["name"], fuel["unit_quantity"]) == ("Fuel Spec-Extra", 10.0)
+    assert _parse(text.replace("TO\nRoad", "TO Road"))["vendor"] == "Roadside Fuel"
+
+
+def test_a_letter_read_for_the_last_zero_of_an_amount() -> None:
+    text = SERVICE_CHECK.replace("$8.00\n", "$8.0OźŚŘ\n").replace("Tax $3", "Tax $8")
+    data = _parse(text)
+    assert _items(data)["Service (20.00%)"]["total_price"] == 8.0
+    assert (data["tax"], data["total"]) == (3.0, 51.0)
+
+
+@pytest.mark.parametrize(
+    ("logo", "vendor"),
+    [
+        ("Harbar", "Harbor Raw Bar"),  # near-copy of the first word
+        ("Hấbo", "Harbor Raw Bar"),  # letters of no Western language
+        ("Joe's", "Joe's"),  # another name: kept
+        ("Café Olé", "Café Olé"),
+    ],
+)
+def test_a_misread_logo_gives_way_to_the_printed_name(logo: str, vendor: str) -> None:
+    assert _parse(f"{logo}\n{SERVICE_CHECK}")["vendor"] == vendor
+
+
+CAFE = """Harbor Grill
+123 Main St
+Austin, TX 78701
+12/05/2026 1:15 PM
+1 Burger 14.00
+1 Fries 6.00
+Subtotal 20.00
+Tax {tax}
+{extra}Total {total}
+VISA {total}
+"""
+
+
+def test_one_misread_tax_digit_is_repaired() -> None:
+    assert _parse(CAFE.format(tax="1.65", extra="", total="26.65"))["tax"] == 6.65
+
+
+@pytest.mark.parametrize(
+    ("extra", "total"),
+    [
+        ("Tip 3.00\n", "24.65"),
+        ("DONATION 1.00\n", "22.65"),
+        ("STORE COUPON -1.00\n", "20.65"),
+    ],
+)
+def test_a_row_that_explains_the_gap_keeps_the_tax(extra: str, total: str) -> None:
+    assert _parse(CAFE.format(tax="1.65", extra=extra, total=total))["tax"] == 1.65
+
+
+@pytest.mark.parametrize(
+    ("name", "below"),
+    [
+        ("Phở Hòa", "Authentic Vietnamese Cuisine"),
+        ("Best Buy", "Best Buy Union Square"),
+        ("LOWE'S", "Lowes Home Centers LLC"),
+    ],
+)
+def test_a_real_name_above_a_tagline_stays(name: str, below: str) -> None:
+    text = CAFE.format(tax="1.65", extra="", total="21.65")
+    assert _parse(text.replace("Harbor Grill", f"{name}\n{below}"))["vendor"] == name

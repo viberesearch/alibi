@@ -28,7 +28,7 @@ from alibi.clouds.formation import (
 from alibi.db.connection import DatabaseManager
 from alibi.db import v2_store
 from alibi.extraction.fiscal_qr import find_fiscal_qr, reconcile_fiscal_qr
-from alibi.normalizers.dates import us_date_from_text
+from alibi.normalizers.dates import canadian_date_from_text, us_date_from_text
 from alibi.normalizers.jurisdiction import apply_jurisdiction
 from alibi.normalizers.tax_ids import eu_vat_valid
 from alibi.processing.trip_context import apply_trip_context
@@ -1012,6 +1012,9 @@ class ProcessingPipeline:
         us = extracted_data.get("country") == "US"
         if us and not from_yaml and ocr_text:
             parsed = us_date_from_text(parsed, ocr_text)
+            extracted_data["date"] = parsed.isoformat()
+        elif extracted_data.get("country") == "CA" and not from_yaml and ocr_text:
+            parsed = canadian_date_from_text(parsed, ocr_text)
             extracted_data["date"] = parsed.isoformat()
         validated = self._validate_date(
             parsed,

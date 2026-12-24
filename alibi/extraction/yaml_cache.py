@@ -370,10 +370,14 @@ def read_yaml_cache(
         return None
 
 
-# Line-item keys only alibi/services/confirmed_fields.py may write: a
-# `confirmed` list makes ingest stamp the item user_confirmed, so a model's
-# output (or text on the photographed receipt) must never carry one in.
-OWNER_ONLY_ITEM_KEYS = ("confirmed", "reconciled_from")
+# Line-item keys only the owner's edits (alibi/services/confirmed_fields.py) may
+# write: a `confirmed` list makes ingest stamp the item user_confirmed and
+# `excluded` takes the line out of the fact, so a model's output (or text on
+# the photographed receipt) must never carry one in.
+OWNER_ONLY_ITEM_KEYS = ("confirmed", "reconciled_from", "excluded", "excluded_reason")
+
+# The same for the document: `items_unreliable` takes its items out of analytics.
+OWNER_ONLY_DOCUMENT_KEYS = ("items_unreliable", "items_unreliable_reason")
 
 
 def drop_owner_only_keys(items: Any) -> None:
@@ -389,6 +393,13 @@ def drop_owner_only_keys(items: Any) -> None:
                 logger.warning(
                     "Dropped %r from extracted item %r", key, item.get("name")
                 )
+
+
+def drop_owner_only_document_keys(data: dict[str, Any]) -> None:
+    """Remove ``OWNER_ONLY_DOCUMENT_KEYS`` from an extraction, in place."""
+    for key in OWNER_ONLY_DOCUMENT_KEYS:
+        if data.pop(key, None) is not None:
+            logger.warning("Dropped %r from an extraction", key)
 
 
 def write_yaml_cache(
@@ -510,6 +521,7 @@ def write_yaml_cache(
         else:
             output[key] = default
 
+    drop_owner_only_document_keys(extracted_data)
     # Write non-template fields from extraction (preserves any extra data)
     for key, value in extracted_data.items():
         if key == "document_type":
