@@ -65,7 +65,7 @@ _DETAIL_BODY = (
 )
 # "1.27 lb @ 0.79/lb [1.00]": a weight detail row, alone on its line
 _WEIGHT_DETAIL = re.compile(
-    rf"^(?:\(N\)\s*)?{_DETAIL_BODY}(?:\s+\$?(?P<total>{_AMOUNT}))?(?:\s+(?P<flag>{_FLAGS}))?\s*$",
+    rf"^(?:\(N\)\s*)?{_DETAIL_BODY}(?:\s+\$?(?P<total>{_AMOUNT}))?(?:\s+(?P<flag>{_FLAGS}|FP|[-*]?HST))?\s*$",
     re.IGNORECASE,
 )
 # "(G) 2.08lb - (T) 0.01lb": gross and tare weight, above the net weight row
@@ -75,7 +75,7 @@ _WEIGHT_IN_NAME = re.compile(rf"^(?P<head>.*?)\s*{_DETAIL_BODY}$", re.IGNORECASE
 # "2 @ 3.99 [7.98]"
 _COUNT_DETAIL = re.compile(
     r"^(?P<qty>\d+)\s*(?:@|x)\s*\$?\s?(?P<up>\d+\.\d{2,3})\s*(?:ea\.?|each)?"
-    rf"(?:\s+\$?(?P<total>{_AMOUNT}))?(?:\s+(?P<flag>{_FLAGS}))?\s*$",
+    rf"(?:\s+\$?(?P<total>{_AMOUNT}))?(?:\s+(?P<flag>{_FLAGS}|FP|[-*]?HST))?\s*$",
     re.IGNORECASE,
 )
 _LEADING_COUNT = re.compile(r"^(?P<qty>\d{1,2})(?:\s*x)?\s+(?=[A-Za-z])", re.IGNORECASE)
@@ -228,10 +228,14 @@ def _num(text: str | None) -> float | None:
         return None
 
 
+_GLUED_FLAG = re.compile(r"(?<=\d\.\d\d)(?=(?:FP|[-*]?HST)$)")
+
+
 def _clean(line: str) -> str:
     """The line with currency signs dropped and spaces collapsed."""
     line = re.sub(r"\$\s*(?=\d)", "", line)
     line = re.sub(r"\s+", " ", line).strip()
+    line = _GLUED_FLAG.sub(" ", line)  # "$5.00FP"
     return re.sub(r"^\*{2,}\s*", "", line)  # "**** TOTAL 12.05"
 
 
@@ -265,8 +269,18 @@ def _adjustment(name: str, amount: float, subcategory: str) -> dict[str, Any]:
     return item
 
 
+# "EXEMPLE SERVICE/TIP(15%) $15.15": one row per percent, named an example
+_TIP_EXAMPLE = re.compile(
+    r"^ex[ae]mples?\b.{0,40}?(?:tip|service|pourboire|gratuit\w{0,3})\W{0,3}"
+    r"\d{1,2}(?:\.\d+)?\s*%",
+    re.IGNORECASE,
+)
+
+
 def is_tip_table(line: str) -> bool:
     """A suggested-tip table row, or the line that introduces one."""
+    if _TIP_EXAMPLE.match(line):
+        return True
     if len(_TIP_TABLE_CELL.findall(line)) >= 2:
         return True
     if _TIP_INTRO.search(line) and (
@@ -367,6 +381,24 @@ def _apply_detail(item: dict[str, Any], m: re.Match[str]) -> None:
     if m.groupdict().get("flag"):
         item["_flag"] = m.group("flag").upper()
     item["_detailed"] = True
+
+
+# Names that begin with their number
+_NUMBER_NAME = re.compile(
+    r"^(?:7[\s-]*up|3\s+musketeers|5\s+gum|3\s+amigos|4\s+(?:fromages|cheese))\b",
+    re.IGNORECASE,
+)
+
+
+def _number_in_name(
+    lead: re.Match[str], name: str, amount: float, flag: str | None
+) -> bool:
+    """The leading number belongs to the name ("7 UP"). Shops print ``FP`` as well
+    as restaurants, so there a count must also divide the amount to the cent."""
+    qty = int(lead.group("qty"))
+    if _NUMBER_NAME.match(name):
+        return True
+    return flag == "FP" and qty > 1 and round(amount * 100) % qty != 0
 
 
 def _scan_items(lines: list[str], *, restaurant: bool) -> list[dict[str, Any]]:
@@ -479,7 +511,7 @@ def _scan_items(lines: list[str], *, restaurant: bool) -> list[dict[str, Any]]:
             item["_flag"] = row["flag"]
         if restaurant:
             lead = _LEADING_COUNT.match(name)
-            if lead:
+            if lead and not _number_in_name(lead, name, amount, row["flag"]):
                 qty = int(lead.group("qty"))
                 item["name"] = name[lead.end() :].strip()
                 if qty > 1:
@@ -490,13 +522,14 @@ def _scan_items(lines: list[str], *, restaurant: bool) -> list[dict[str, Any]]:
 
 
 def _counted_rows(items: list[dict[str, Any]]) -> bool:
-    """Most rows start with a count ("1 Latte 5.25") and none has a tax flag."""
+    """Most rows start with a count ("1 Latte 5.25") and none has a grocery tax
+    flag (a Quebec restaurant prints ``FP`` after every price)."""
     named = [str(i["name"]) for i in items if i.get("category") != "adjustment"]
     counted = [n for n in named if _LEADING_COUNT.match(n)]
     return (
         len(named) >= 2
         and len(counted) >= 0.8 * len(named)
-        and not any(i.get("_flag") for i in items)
+        and not any(i.get("_flag") not in (None, "FP") for i in items)
     )
 
 
@@ -1082,6 +1115,13 @@ def _settle_flags(
             item["tax_rate"] = 0
 
 
+# "505 rue Principale", "12, RUE DU MOULIN"; not when the date follows on the line
+_RUE = re.compile(
+    r"^\d[\d-]*,?\s+(?:rue|chemin|ch\.|boul(?:evard|\.)|av(?:enue|\.))\s(?!.*\d:\d\d)",
+    re.IGNORECASE,
+)
+
+
 def _clean_header(data: dict[str, Any]) -> None:
     """Vendor and address of an e-mail style receipt ("Your trip with RideCo")."""
     vendor = str(data.get("vendor") or data.get("issuer") or "")
@@ -1091,7 +1131,7 @@ def _clean_header(data: dict[str, Any]) -> None:
         data[key] = m.group("vendor").strip()
     address_key = "vendor_address" if key == "vendor" else "issuer_address"
     address = str(data.get(address_key) or "")
-    if address and not _STREET.search(address):
+    if address and not (_STREET.search(address) or _RUE.search(address)):
         data.pop(address_key, None)
 
 

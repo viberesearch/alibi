@@ -823,17 +823,56 @@ def test_extraction_output_cannot_confirm_itself(
     assert "confirmed" not in alt["items"][0]
 
 
-def test_a_confirmed_path_fills_the_blank_category(
-    db: DatabaseManager, tmp_path: Path
+@pytest.mark.parametrize(
+    ("own", "confirmed", "expected"),
+    [
+        (None, ["category_path"], "Cheese"),
+        ("Non_Item", ["category_path"], "Cheese"),  # an older machine guess
+        ("Dairy", ["category_path", "category"], "Dairy"),  # confirmed as well
+    ],
+)
+def test_the_category_follows_a_confirmed_path(
+    db: DatabaseManager,
+    tmp_path: Path,
+    own: str | None,
+    confirmed: list[str],
+    expected: str,
 ) -> None:
-    """78 confirmed items had a category path and no category (2026-12-24)."""
     src = _ingest(db, tmp_path, "r", _receipt([dict(MILK), dict(BREAD)]))
     path = _yaml_of(db, src)
     stored = yaml.safe_load(path.read_text())
-    for line, own in zip(stored["line_items"], (None, "Dairy")):
-        line.update(category_path="food > dairy > cheese", confirmed=["category_path"])
-        line["category"] = own
+    stored["line_items"][0].update(
+        category=own, category_path="food > dairy > cheese", confirmed=confirmed
+    )
     path.write_text(yaml.safe_dump(stored, sort_keys=False))
     _reingest(db, src)
-    assert _item(db, "Milk")["category"] == "Cheese"
-    assert _item(db, "Rye")["category"] == "Dairy"
+    assert _item(db, "Milk")["category"] == expected
+
+
+def test_setting_a_path_sets_the_category_of_that_item_only(
+    db: DatabaseManager, tmp_path: Path
+) -> None:
+    from alibi.services.correction import update_fact_item
+
+    for name, day in (("a", "2026-09-07"), ("b", "2026-09-08")):
+        _ingest(db, tmp_path, name, _receipt([dict(MILK), dict(BREAD)], date=day))
+    rows = db.fetchall("SELECT id FROM fact_items WHERE name LIKE '%Milk%' ORDER BY id")
+    db.get_connection().execute("UPDATE fact_items SET category = 'Non_Item'")
+    db.get_connection().commit()
+    first, second = (r["id"] for r in rows)
+    assert update_fact_item(db, first, {"category_path": "food > dairy > milk"})
+    got = {r["id"]: r["category"] for r in db.fetchall("SELECT * FROM fact_items")}
+    assert (got[first], got[second]) == ("Milk", "Non_Item")
+
+
+def test_setting_a_path_keeps_a_confirmed_category(
+    db: DatabaseManager, tmp_path: Path
+) -> None:
+    from alibi.services.correction import update_fact_item
+    from alibi.services.enrichment_review import confirm_enrichment
+
+    _ingest(db, tmp_path, "r", _receipt([dict(MILK), dict(BREAD)]))
+    item_id = _item(db, "Milk")["id"]
+    assert confirm_enrichment(db, item_id, category="Plant Drinks")
+    assert update_fact_item(db, item_id, {"category_path": "food > dairy > milk"})
+    assert _item(db, "Milk")["category"] == "Plant Drinks"

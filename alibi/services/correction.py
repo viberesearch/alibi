@@ -17,6 +17,7 @@ from alibi.clouds.correction import CorrectionResult
 from alibi.clouds import correction as _correction
 from alibi.db.connection import DatabaseManager
 from alibi.db import v2_store
+from alibi.enrichment.taxonomy import leaf_of, normalize_path
 from alibi.identities.matching import ensure_vendor_identity
 from alibi.normalizers.vendors import normalize_vendor
 from alibi.services.events import EventType, event_bus
@@ -465,6 +466,16 @@ _SIBLING_PROTECTED_SOURCES = frozenset(
 )
 
 
+def _category_confirmed(db: DatabaseManager, item: Mapping[str, Any]) -> bool:
+    """A person confirmed the item's category itself (its atom says so)."""
+    row = db.fetchone("SELECT data FROM atoms WHERE id = ?", (item.get("atom_id"),))
+    try:
+        confirmed = json.loads(row["data"]).get("confirmed") if row else None
+    except TypeError, ValueError, AttributeError:
+        return False
+    return isinstance(confirmed, (dict, list)) and "category" in confirmed
+
+
 def update_fact_item(
     db: DatabaseManager,
     fact_item_id: str,
@@ -489,6 +500,9 @@ def update_fact_item(
     human edits, i.e. updates without a machine ``enrichment_source``: a pass
     that propagated its own guesses made the siblings rewrite one another every
     cycle.
+
+    A ``category_path`` without a ``category`` sets the category to its leaf,
+    unless a person confirmed the item's category.
 
     Returns:
         True if the fact item was found and updated, False if it does not
@@ -540,6 +554,15 @@ def update_fact_item(
                 fields[nf] = float(str(v))
             except ValueError, TypeError:
                 fields[nf] = None
+
+    # Siblings get only what the caller changed, not a category derived below:
+    # they keep their own path.
+    changed_propagatable = {"brand", "category"} & set(fields)
+
+    # The flat category is the leaf of its path.
+    path = normalize_path(str(fields.get("category_path") or ""))
+    if path and "category" not in fields and not _category_confirmed(db, existing):
+        fields = {**fields, "category": leaf_of(path)}
 
     # Normalize category to title case for consistency
     # (LLM returns lowercase "dairy", cloud returns "Dairy" — standardize)
@@ -609,8 +632,6 @@ def update_fact_item(
     # Sibling propagation: spread brand/category to items with same name
     if propagate is None:
         propagate = incoming_source in (None, "", _HUMAN_STAMP)
-    propagation_fields = {"brand", "category"}
-    changed_propagatable = propagation_fields & set(fields)
     if propagate and changed_propagatable:
         try:
             name_norm = existing.get("name_normalized") or existing.get("name")
